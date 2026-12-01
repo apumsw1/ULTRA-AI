@@ -417,6 +417,24 @@ class ModelRouter(
         toolCatalogJson: String,
         screenContext: String,
         languageLabel: String
+    ): Result<Pair<String, ReasoningDecision>> = reasonAndPlanWithContext(
+        userMessage = userMessage,
+        history = history,
+        memoryContext = memoryContext,
+        toolCatalogJson = toolCatalogJson,
+        screenContext = screenContext,
+        languageLabel = languageLabel
+    )
+
+    suspend fun reasonAndPlanWithContext(
+        userMessage: String,
+        history: List<Pair<String, String>>,
+        memoryContext: String,
+        toolCatalogJson: String,
+        screenContext: String,
+        languageLabel: String,
+        personalityDirective: String = "",
+        awarenessContext: String = ""
     ): Result<Pair<String, ReasoningDecision>> {
         if (networkMonitor != null && !networkMonitor.checkCurrentConnectivity()) {
             val msg = "No internet connection"
@@ -434,7 +452,9 @@ class ModelRouter(
             screenContext = screenContext,
             languageLabel = languageLabel,
             speedProfile = settings.aiSpeedProfile,
-            userDisplayName = settings.userDisplayName
+            userDisplayName = settings.userDisplayName,
+            personalityDirective = personalityDirective,
+            awarenessContext = awarenessContext
         )
 
         return routePlannerCall(
@@ -448,7 +468,10 @@ class ModelRouter(
             history = history,
             toolCatalogJson = toolCatalogJson,
             screenContext = screenContext,
-            languageLabel = languageLabel
+            languageLabel = languageLabel,
+            personalityDirective = personalityDirective,
+            memoryContext = memoryContext,
+            awarenessContext = awarenessContext
         )
     }
 
@@ -512,7 +535,10 @@ Instructions:
         history: List<Pair<String, String>>,
         toolCatalogJson: String,
         screenContext: String,
-        languageLabel: String
+        languageLabel: String,
+        personalityDirective: String = "",
+        memoryContext: String = "",
+        awarenessContext: String = ""
     ): Result<Pair<String, ReasoningDecision>> {
         return when (mode) {
             AiProviderMode.CLOUDFLARE_WORKER -> {
@@ -524,7 +550,10 @@ Instructions:
                     history = history,
                     toolCatalogJson = toolCatalogJson,
                     screenContext = screenContext,
-                    languageLabel = languageLabel
+                    languageLabel = languageLabel,
+                    personalityDirective = personalityDirective,
+                    memoryContext = memoryContext,
+                    awarenessContext = awarenessContext
                 )
             }
             AiProviderMode.FIREBASE_AI -> {
@@ -548,7 +577,10 @@ Instructions:
                         history = history,
                         toolCatalogJson = toolCatalogJson,
                         screenContext = screenContext,
-                        languageLabel = languageLabel
+                        languageLabel = languageLabel,
+                        personalityDirective = personalityDirective,
+                        memoryContext = memoryContext,
+                        awarenessContext = awarenessContext
                     ).recoverCatching { gwErr ->
                         val fbErr = firebaseRes.exceptionOrNull()?.message ?: "Firebase AI unavailable"
                         throw IllegalStateException("Online AI unavailable ($fbErr; Worker: ${gwErr.message})")
@@ -562,7 +594,10 @@ Instructions:
                     history = history,
                     toolCatalogJson = toolCatalogJson,
                     screenContext = screenContext,
-                    languageLabel = languageLabel
+                    languageLabel = languageLabel,
+                    personalityDirective = personalityDirective,
+                    memoryContext = memoryContext,
+                    awarenessContext = awarenessContext
                 )
             }
         }
@@ -619,7 +654,10 @@ Instructions:
         history: List<Pair<String, String>>,
         toolCatalogJson: String,
         screenContext: String,
-        languageLabel: String
+        languageLabel: String,
+        personalityDirective: String = "",
+        memoryContext: String = "",
+        awarenessContext: String = ""
     ): Result<Pair<String, ReasoningDecision>> = withContext(Dispatchers.IO) {
         try {
             val endpoint = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/api/voice")
@@ -639,6 +677,15 @@ Instructions:
                 put("tools", toolCatalogJson)
                 if (screenContext.isNotBlank()) {
                     put("screenContext", screenContext)
+                }
+                if (personalityDirective.isNotBlank()) {
+                    put("personality", personalityDirective)
+                }
+                if (memoryContext.isNotBlank() && memoryContext != "None") {
+                    put("memoryContext", memoryContext)
+                }
+                if (awarenessContext.isNotBlank()) {
+                    put("awarenessContext", awarenessContext)
                 }
             }
             val bodyStr = bodyJson.toString()
@@ -891,7 +938,9 @@ Instructions:
         screenContext: String,
         languageLabel: String,
         speedProfile: AiSpeedProfile,
-        userDisplayName: String
+        userDisplayName: String,
+        personalityDirective: String = "",
+        awarenessContext: String = ""
     ): String {
         val historyBlock = if (history.isEmpty()) "None" else history.takeLast(10).joinToString("\n") { "${it.first}: ${it.second}" }
         val userNameNote = if (userDisplayName.isNotBlank()) "User's given name: $userDisplayName\n" else ""
@@ -900,19 +949,26 @@ Instructions:
             AiSpeedProfile.BALANCED -> "Think analytically and verify dependencies before acting."
             AiSpeedProfile.DEEP_THINK -> "Perform thorough multi-step analysis in thoughtSummary before concluding or planning actions."
         }
+        val personaBlock = if (personalityDirective.isNotBlank()) "$personalityDirective\n" else ""
+        val awarenessBlock = if (awarenessContext.isNotBlank()) "Device Awareness: $awarenessContext\n" else ""
         return """
 You are ULTRA AI, a warm, intelligent, human-like Android assistant and autonomous Jarvis task agent similar to ChatGPT.
-${userNameNote}Preferred language: $languageLabel (respond naturally in Bengali, Hindi, English, or Banglish matching the user; avoid Markdown symbols like ** or # so voice playback sounds natural).
+${userNameNote}${personaBlock}Voice/Chat Language Mode: $languageLabel.
+CRITICAL MIXED-LANGUAGE RULE: Automatically match the exact language or mixed code-switching (English, Bengali বাংলা, Banglish, Hindi हिन्दी, Hinglish) of the User Request, just like ChatGPT. Avoid Markdown symbols like ** or # so voice playback sounds natural.
 $reasoningInstruction
+$awarenessBlock
 For tasks inside an app (e.g. "open YouTube and search...", "open Facebook and scroll...", "open Settings and turn on..."):
 - First call `open_app` (or `open_device_settings`) AND set `nextActionNeeded = true` so ULTRA AI waits for the app window, inspects Accessibility nodes, and executes follow-up clicks/typing/scrolling autonomously.
+- Use `configure_assistant_voice` if the user asks to change male/female voice, speech rate, personality mode, or assistant name.
+- Use `manage_memory` if the user explicitly asks to remember or forget a preference or note.
+- Use `deep_research` if the user asks for verified multi-source research with citations.
 - Use `read_screen_aloud` when asked to read what is on screen or summarize the visible page/email.
 - Use `scroll_screen` with `'down'`, `'up'`, `'left'`, or `'right'`.
 - Email safety rules: use `manage_email` (`open_email`, `read_email`, `next_email`, `go_back`, `delete_email`). NEVER delete emails proactively and NEVER bulk-delete emails; only schedule `delete_email` when the user explicitly asks to delete a specific open email (the system will enforce confirmation).
 - Context-aware "Next": if user is in an email screen, advance to the next email; if listening to media, skip track; if browsing feeds/videos, scroll or tap Next.
 - Never claim you completed a device action unless you schedule the corresponding tool in toolCalls.
 
-Temporary Session Context:
+Relevant Memory Context:
 $memoryContext
 
 Current Screen Context:

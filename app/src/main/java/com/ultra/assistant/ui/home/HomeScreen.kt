@@ -49,8 +49,11 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.ThumbDown
+import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -131,7 +134,9 @@ fun HomeScreen(
     onCycleOperatingMode: () -> Unit,
     onCycleSpeedProfile: () -> Unit,
     onRequestAllRuntimePermissions: () -> Unit,
-    onOpenBatterySettings: () -> Unit
+    onOpenBatterySettings: () -> Unit,
+    onOpenBrainScreen: () -> Unit = {},
+    onSubmitFeedback: (Boolean, String) -> Unit = { _, _ -> }
 ) {
     var commandText by rememberSaveable { mutableStateOf("") }
     var showHistorySheet by remember { mutableStateOf(false) }
@@ -355,7 +360,7 @@ fun HomeScreen(
                         )
                         Column {
                             Text(
-                                text = "ULTRA AI",
+                                text = settings.assistantName.ifBlank { "ULTRA AI" },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
@@ -472,6 +477,13 @@ fun HomeScreen(
                         testTag = "home_speed_chip"
                     )
                     JarvisChip(
+                        label = "Brain: ${settings.personalityMode.label}",
+                        accent = NeuralViolet,
+                        icon = Icons.Default.Psychology,
+                        onClick = onOpenBrainScreen,
+                        testTag = "home_brain_chip"
+                    )
+                    JarvisChip(
                         label = "Access: $grantedCount/7",
                         accent = if (grantedCount >= 5) EmeraldVerified else AmberWarning,
                         icon = Icons.Default.Security,
@@ -579,7 +591,10 @@ fun HomeScreen(
                 items(conversations, key = { it.id }) { msg ->
                     ChatBubbleItem(
                         message = msg,
-                        onSpeakClick = { onSpeakText(msg.content) }
+                        onSpeakClick = { onSpeakText(msg.content) },
+                        onFeedback = { positive ->
+                            onSubmitFeedback(positive, msg.content.take(40))
+                        }
                     )
                 }
 
@@ -875,7 +890,8 @@ private fun WizardPermissionRow(
 @Composable
 private fun ChatBubbleItem(
     message: ConversationMessageEntity,
-    onSpeakClick: () -> Unit
+    onSpeakClick: () -> Unit,
+    onFeedback: (Boolean) -> Unit
 ) {
     val isUser = message.role.equals("user", ignoreCase = true)
     var thoughtExpanded by remember(message.id) { mutableStateOf(false) }
@@ -982,18 +998,45 @@ private fun ChatBubbleItem(
                         Text(
                             text = message.providerLabel.ifBlank { "ULTRA AI" },
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        IconButton(
-                            onClick = onSpeakClick,
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.VolumeUp,
-                                contentDescription = "Speak reply aloud",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp)
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { onFeedback(true) },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.ThumbUp,
+                                    contentDescription = "Helpful response",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { onFeedback(false) },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.ThumbDown,
+                                    contentDescription = "Needs improvement",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = onSpeakClick,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.VolumeUp,
+                                    contentDescription = "Speak reply aloud",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }

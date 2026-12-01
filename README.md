@@ -4,9 +4,9 @@ ULTRA AI transforms `ULTRA-AI-Assistant` into an integrated, tool-using Android 
 
 ## Architecture Overview
 
-- **AI Brain (`com.ultra.assistant.brain`)**:
+- **AI Brain (`com.ultra.assistant.brain`, `awareness`, `research`, `security`)**:
   - `AIEngine` & `ModelRouter`: Multi-provider routing across Firebase AI Logic (`gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-4-argon`) and the Cloudflare Worker gateway (`POST /api/voice`).
-  - `IntentEngine`, `ReasoningEngine`, `ContextManager`, `TaskPlanner`, `ResultVerifier`, and `AgentManager`.
+  - `IntentEngine`, `ReasoningEngine`, `AgentOrchestrator` (10 specialized roles), `ThinkingEngine`, `PersonalityEngine` (6 modes + full mix-language mirroring), `FeedbackLearningManager`, `AwarenessEngine`, `ResearchEngine`, `SecurityManager`, `ContextManager`, `TaskPlanner`, `ResultVerifier`, and `AgentManager`.
 - **Android Control Engine (`com.ultra.assistant.control`)**:
   - `UltraAccessibilityService` & `ScreenController`: Reads accessible UI trees, clicks controls by text/viewId, enters text into non-password fields, scrolls, and performs global back navigation.
   - `AppController`: Enumerates launchable apps, checks availability, launches apps, and opens Android App Info.
@@ -15,11 +15,11 @@ ULTRA AI transforms `ULTRA-AI-Assistant` into an integrated, tool-using Android 
   - `BrowserController`: Validates `http://` / `https://` URLs and launches Google or YouTube Music search.
   - `DeviceManagementController` + `UltraDeviceAdminReceiver`: Reads device diagnostics and executes `lockNow()` only when user-activated in Android Device Admin settings.
 - **Typed Tool Execution (`com.ultra.assistant.tools`)**:
-  - 21 registered tools (`open_app`, `search_youtube`, `control_media_volume`, `toggle_flashlight`, `open_device_settings`, `make_phone_call`, `navigate_system`, `get_accessible_screen`, `read_screen_aloud`, `click_ui_element`, `type_text`, `scroll_screen`, `press_back`, `get_notifications`, `prepare_sms`, `manage_email`, `open_browser`, `search_web`, `get_device_information`, `create_reminder`, `manage_approved_automation`) with argument validation, risk levels (`LOW`/`MEDIUM`/`HIGH`), confirmation dialogs, and session audit logs.
-- **Voice & Overlay (`com.ultra.assistant`)**:
-  - `VoiceAssistantService` (foreground microphone service), `ContinuousAudioCaptureEngine`, `VoiceAudioController`, `WakeWordEngine`, `LanguageManager` (English, বাংলা, हिन्दी), `FloatingDot`, and WorkManager `TaskReminderWorker`.
-- **Encrypted Memory & Privacy (`com.ultra.assistant.memory`)**:
-  - Ephemeral session store + Room database schema with `MemoryCrypto` (Android Keystore AES-256-GCM), `PrivacyGuard` (blocks OTPs/passwords/tokens/private SMS & notifications), TTL expiration, and user deletion.
+  - 24 synchronized tools (`open_app`, `search_youtube`, `control_media_volume`, `toggle_flashlight`, `open_device_settings`, `make_phone_call`, `navigate_system`, `get_accessible_screen`, `read_screen_aloud`, `click_ui_element`, `type_text`, `scroll_screen`, `press_back`, `get_notifications`, `prepare_sms`, `manage_email`, `open_browser`, `search_web`, `get_device_information`, `create_reminder`, `manage_approved_automation`, `configure_assistant_voice`, `manage_memory`, `deep_research`) with argument validation, risk levels (`LOW`/`MEDIUM`/`HIGH`), confirmation dialogs, and session audit logs.
+- **Voice, Localization & Overlay (`com.ultra.assistant`)**:
+  - `VoiceAssistantService` (foreground microphone service), `ContinuousAudioCaptureEngine`, `VoiceAudioController`, `WakeWordEngine`, `LanguageManager` + `AppStrings` (English UI by default with independent Voice/Chat full mix-language detection for English, বাংলা, हिन्दी, Banglish, Hinglish), spoken voice/personality switching, `FloatingDot`, and WorkManager `TaskReminderWorker`.
+- **Dual-Tier Encrypted Memory & Privacy (`com.ultra.assistant.memory`)**:
+  - Ephemeral session store + Room v4 FTS4 & 64-dim cosine semantic search database (`MemorySemanticIndex`) with `MemoryCrypto` (Android Keystore AES-256-GCM), `PrivacyGuard` (blocks OTPs/passwords/tokens/private SMS & notifications), TTL expiration, and user deletion.
 
 ## Permissions & Revocation Guide
 
@@ -32,7 +32,7 @@ ULTRA AI transforms `ULTRA-AI-Assistant` into an integrated, tool-using Android 
 ## Cloudflare Workers (`ultra-ai-voice`) Setup
 
 - **Official Worker Base URL**: `https://ultra-ai-voice.ultraloader.workers.dev/`
-- **Endpoints**: `GET /health`, `POST /api/voice`, `POST /api/transcribe`, `POST /api/tts`
+- **Endpoints**: `GET /health`, `GET /api/tools`, `POST /api/tools/validate`, `POST /api/voice`, `POST /api/research`, `POST /api/transcribe`, `POST /api/tts`
 - **Required/Optional Worker Secrets** (`npx wrangler secret put`):
   - `ULTRA_AUTH_TOKEN` — Required Bearer token for protected endpoints (fail-closed in production unless `DEV_ALLOW_UNAUTHENTICATED = "true"` is set explicitly for local dev). Configure the matching token in the Android app's **Settings > Worker Bearer Token** or via `.env` / Secrets (`ULTRA_AUTH_TOKEN`).
   - `GEMINI_API_KEY` — Gemini REST + TTS + Transcription fallback.

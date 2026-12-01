@@ -535,15 +535,7 @@ class VoiceAssistantService : Service(), TextToSpeech.OnInitListener {
                         captureEngine?.processingTurn = false
                         sendVoiceState(if (isSessionListening) "LISTENING" else "IDLE")
                     } else {
-                        if (settingsRepository.languageAutoDetect() && detectedLang != "mixed") {
-                            val mapped = when (detectedLang.lowercase()) {
-                                "bn" -> "বাংলা"
-                                "hi" -> "हिन्दी"
-                                "en" -> "English"
-                                else -> null
-                            }
-                            if (mapped != null) settingsRepository.setLanguage(mapped)
-                        }
+                        // Never overwrite settings.language ("Auto") so mixed Bn/Hi/En stays active seamlessly per turn.
                         sendRecognizedText(transcript)
                         processSpokenTranscript(transcript, currentGen)
                     }
@@ -763,6 +755,13 @@ class VoiceAssistantService : Service(), TextToSpeech.OnInitListener {
             captureEngine?.processingTurn = false
             if (!isRunning || destroyed || speechGenerationId.get() != generationAtStart) {
                 return@launch
+            }
+
+            if (report?.voiceConfigChanged == true) {
+                applyVoiceSettings()
+                runCatching {
+                    getSystemService(NotificationManager::class.java)?.notify(31, createNotification())
+                }
             }
 
             val reply = report?.finalReply?.takeIf { it.isNotBlank() }

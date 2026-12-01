@@ -38,6 +38,15 @@ enum class VoiceGender(val label: String) {
     MALE("Male Voice")
 }
 
+enum class AssistantPersonality(val label: String, val tagline: String) {
+    JARVIS("JARVIS", "Composed, tactical, intelligent precision"),
+    PROFESSIONAL("Professional", "Concise, structured, executive clarity"),
+    FRIENDLY("Friendly", "Warm, empathetic, natural companion"),
+    TECHNICAL("Technical Expert", "Deep engineering & code precision"),
+    RESEARCH("Research Analyst", "Evidence-first, citations & trade-offs"),
+    SIMPLE("Simple Explanation", "Plain language, clear everyday analogies")
+}
+
 enum class ChatBackgroundStyle(val label: String) {
     NEURAL_COSMOS("Neural Cosmos"),
     QUANTUM_GRID("Quantum Grid"),
@@ -53,6 +62,8 @@ enum class UltraThemeStyle(val label: String) {
 
 data class UltraSettings(
     val userDisplayName: String = "",
+    val assistantName: String = "ULTRA AI",
+    val appUiLanguage: String = "English",
     val language: String = "Auto",
     val languageAutoDetect: Boolean = true,
     val wakePhrase: String = "Hey Ultra",
@@ -61,6 +72,7 @@ data class UltraSettings(
     val voicePitch: Float = 1.0f,
     val voiceVolume: Float = 0.95f,
     val autoSpeakChatReplies: Boolean = false,
+    val personalityMode: AssistantPersonality = AssistantPersonality.JARVIS,
     val operatingMode: AiOperatingMode = AiOperatingMode.AUTO,
     val aiProviderMode: AiProviderMode = AiProviderMode.AUTO,
     val aiSpeedProfile: AiSpeedProfile = AiSpeedProfile.BALANCED,
@@ -72,9 +84,12 @@ data class UltraSettings(
     val floatingAssistantEnabled: Boolean = false,
     val continuousListening: Boolean = true,
     val ambientEdgeGlowEnabled: Boolean = true,
+    val longTermMemoryEnabled: Boolean = true,
+    val encryptLongTermMemory: Boolean = true,
+    val autoResearchCitations: Boolean = true,
     val cloudSyncEnabled: Boolean = false,
     val encryptCloudMemory: Boolean = false,
-    val memoryTtlDays: Int = 1,
+    val memoryTtlDays: Int = 30,
     val allowNotificationContext: Boolean = false,
     val requireSmsConfirmation: Boolean = true,
     val requireCallConfirmation: Boolean = true,
@@ -93,6 +108,7 @@ data class UltraSettings(
             val suffixes = listOf(
                 "/api/tools/validate",
                 "/api/transcribe",
+                "/api/research",
                 "/api/voice",
                 "/api/tts",
                 "/api/tools",
@@ -149,6 +165,10 @@ class LocalSettingsRepository(context: Context) {
         prefs.edit().putString("user_display_name", name.trim().take(60)).apply()
     }
 
+    fun assistantName(): String = prefs.getString("assistant_name", "ULTRA AI")?.trim().orEmpty().ifBlank { "ULTRA AI" }
+
+    fun appUiLanguage(): String = prefs.getString("app_ui_language", "English") ?: "English"
+
     fun language(): String = prefs.getString("language", "Auto") ?: "Auto"
 
     fun setLanguage(v: String) {
@@ -163,11 +183,19 @@ class LocalSettingsRepository(context: Context) {
         enumValues<VoiceGender>().firstOrNull { it.name == prefs.getString("voice_gender", VoiceGender.FEMALE.name) }
             ?: VoiceGender.FEMALE
 
+    fun setVoiceGenderSync(gender: VoiceGender) {
+        prefs.edit().putString("voice_gender", gender.name).apply()
+    }
+
     fun voiceSpeed(): Float = prefs.getFloat("voice_speed", 1.0f).coerceIn(0.75f, 1.35f)
 
     fun voicePitch(): Float = prefs.getFloat("voice_pitch", 1.0f).coerceIn(0.75f, 1.35f)
 
     fun voiceVolume(): Float = prefs.getFloat("voice_volume", 0.95f).coerceIn(0.1f, 1.0f)
+
+    fun personalityMode(): AssistantPersonality =
+        enumValues<AssistantPersonality>().firstOrNull { it.name == prefs.getString("personality_mode", AssistantPersonality.JARVIS.name) }
+            ?: AssistantPersonality.JARVIS
 
     fun continuousListening(): Boolean = prefs.getBoolean("continuous_listening", true)
 
@@ -176,6 +204,12 @@ class LocalSettingsRepository(context: Context) {
     fun ambientEdgeGlowEnabled(): Boolean = prefs.getBoolean("ambient_edge_glow", true)
 
     fun batteryConsciousListening(): Boolean = prefs.getBoolean("battery_conscious_listening", true)
+
+    fun longTermMemoryEnabled(): Boolean = prefs.getBoolean("long_term_memory_enabled", true)
+
+    fun encryptLongTermMemory(): Boolean = prefs.getBoolean("encrypt_long_term_memory", true)
+
+    fun memoryTtlDays(): Int = prefs.getInt("memory_ttl_days", 30).coerceIn(1, 365)
 
     fun operatingMode(): AiOperatingMode =
         enumValues<AiOperatingMode>().firstOrNull { it.name == prefs.getString("operating_mode", AiOperatingMode.AUTO.name) }
@@ -218,9 +252,12 @@ class LocalSettingsRepository(context: Context) {
                 encryptCloudMemory = false
             )
             val cleanName = next.userDisplayName.trim().take(60)
+            val cleanAssistantName = next.assistantName.trim().take(30).ifBlank { "ULTRA AI" }
             val normalizedWorker = UltraSettings.normalizeWorkerEndpoint(next.workerEndpoint)
             data[KEY_USER_DISPLAY_NAME] = cleanName
-            data[KEY_LANGUAGE] = next.language
+            data[KEY_ASSISTANT_NAME] = cleanAssistantName
+            data[KEY_APP_UI_LANGUAGE] = next.appUiLanguage.ifBlank { "English" }
+            data[KEY_LANGUAGE] = next.language.ifBlank { "Auto" }
             data[KEY_LANGUAGE_AUTO_DETECT] = next.languageAutoDetect
             data[KEY_WAKE_PHRASE] = next.wakePhrase.trim().ifBlank { "Hey Ultra" }
             data[KEY_VOICE_GENDER] = next.voiceGender.name
@@ -228,6 +265,7 @@ class LocalSettingsRepository(context: Context) {
             data[KEY_VOICE_PITCH] = next.voicePitch.coerceIn(0.75f, 1.35f)
             data[KEY_VOICE_VOLUME] = next.voiceVolume.coerceIn(0.1f, 1.0f)
             data[KEY_AUTO_SPEAK_CHAT] = next.autoSpeakChatReplies
+            data[KEY_PERSONALITY_MODE] = next.personalityMode.name
             data[KEY_OPERATING_MODE] = next.operatingMode.name
             data[KEY_AI_PROVIDER] = next.aiProviderMode.name
             data[KEY_AI_SPEED_PROFILE] = next.aiSpeedProfile.name
@@ -239,6 +277,9 @@ class LocalSettingsRepository(context: Context) {
             data[KEY_FLOATING_ASSISTANT] = next.floatingAssistantEnabled
             data[KEY_CONTINUOUS_LISTENING] = next.continuousListening
             data[KEY_AMBIENT_EDGE_GLOW] = next.ambientEdgeGlowEnabled
+            data[KEY_LONG_TERM_MEMORY] = next.longTermMemoryEnabled
+            data[KEY_ENCRYPT_LONG_TERM] = next.encryptLongTermMemory
+            data[KEY_AUTO_RESEARCH_CITATIONS] = next.autoResearchCitations
             data[KEY_CLOUD_SYNC] = false
             data[KEY_ENCRYPT_CLOUD] = false
             data[KEY_MEMORY_TTL_DAYS] = next.memoryTtlDays.coerceIn(1, 365)
@@ -250,19 +291,25 @@ class LocalSettingsRepository(context: Context) {
 
             prefs.edit()
                 .putString("user_display_name", cleanName)
-                .putString("language", next.language)
+                .putString("assistant_name", cleanAssistantName)
+                .putString("app_ui_language", next.appUiLanguage.ifBlank { "English" })
+                .putString("language", next.language.ifBlank { "Auto" })
                 .putBoolean("language_auto_detect", next.languageAutoDetect)
                 .putString("wake_phrase", next.wakePhrase.trim().ifBlank { "Hey Ultra" })
                 .putString("voice_gender", next.voiceGender.name)
                 .putFloat("voice_speed", next.voiceSpeed.coerceIn(0.75f, 1.35f))
                 .putFloat("voice_pitch", next.voicePitch.coerceIn(0.75f, 1.35f))
                 .putFloat("voice_volume", next.voiceVolume.coerceIn(0.1f, 1.0f))
+                .putString("personality_mode", next.personalityMode.name)
                 .putString("operating_mode", next.operatingMode.name)
                 .putString("ai_provider_mode", next.aiProviderMode.name)
                 .putString("worker_endpoint", normalizedWorker)
                 .putBoolean("continuous_listening", next.continuousListening)
                 .putBoolean("floating_assistant", next.floatingAssistantEnabled)
                 .putBoolean("ambient_edge_glow", next.ambientEdgeGlowEnabled)
+                .putBoolean("long_term_memory_enabled", next.longTermMemoryEnabled)
+                .putBoolean("encrypt_long_term_memory", next.encryptLongTermMemory)
+                .putInt("memory_ttl_days", next.memoryTtlDays.coerceIn(1, 365))
                 .putBoolean("battery_conscious_listening", next.batteryConsciousListening)
                 .apply()
         }
@@ -277,12 +324,16 @@ class LocalSettingsRepository(context: Context) {
             ?: operatingMode()
         val gender = enumValues<VoiceGender>().firstOrNull { it.name == data[KEY_VOICE_GENDER] }
             ?: voiceGender()
+        val personality = enumValues<AssistantPersonality>().firstOrNull { it.name == data[KEY_PERSONALITY_MODE] }
+            ?: personalityMode()
         val bg = enumValues<ChatBackgroundStyle>().firstOrNull { it.name == data[KEY_BG_STYLE] }
             ?: ChatBackgroundStyle.NEURAL_COSMOS
         val theme = enumValues<UltraThemeStyle>().firstOrNull { it.name == data[KEY_THEME_STYLE] }
             ?: UltraThemeStyle.CYBER_CYAN
         return UltraSettings(
             userDisplayName = (data[KEY_USER_DISPLAY_NAME] ?: userDisplayName()).trim().take(60),
+            assistantName = (data[KEY_ASSISTANT_NAME] ?: assistantName()).trim().take(30).ifBlank { "ULTRA AI" },
+            appUiLanguage = data[KEY_APP_UI_LANGUAGE] ?: appUiLanguage(),
             language = data[KEY_LANGUAGE] ?: language(),
             languageAutoDetect = data[KEY_LANGUAGE_AUTO_DETECT] ?: languageAutoDetect(),
             wakePhrase = data[KEY_WAKE_PHRASE] ?: wakePhrase(),
@@ -291,6 +342,7 @@ class LocalSettingsRepository(context: Context) {
             voicePitch = (data[KEY_VOICE_PITCH] ?: voicePitch()).coerceIn(0.75f, 1.35f),
             voiceVolume = (data[KEY_VOICE_VOLUME] ?: voiceVolume()).coerceIn(0.1f, 1.0f),
             autoSpeakChatReplies = data[KEY_AUTO_SPEAK_CHAT] ?: false,
+            personalityMode = personality,
             operatingMode = opMode,
             aiProviderMode = provider,
             aiSpeedProfile = speedProfile,
@@ -302,9 +354,12 @@ class LocalSettingsRepository(context: Context) {
             floatingAssistantEnabled = data[KEY_FLOATING_ASSISTANT] ?: floatingAssistantEnabled(),
             continuousListening = data[KEY_CONTINUOUS_LISTENING] ?: continuousListening(),
             ambientEdgeGlowEnabled = data[KEY_AMBIENT_EDGE_GLOW] ?: ambientEdgeGlowEnabled(),
+            longTermMemoryEnabled = data[KEY_LONG_TERM_MEMORY] ?: longTermMemoryEnabled(),
+            encryptLongTermMemory = data[KEY_ENCRYPT_LONG_TERM] ?: encryptLongTermMemory(),
+            autoResearchCitations = data[KEY_AUTO_RESEARCH_CITATIONS] ?: true,
             cloudSyncEnabled = false,
             encryptCloudMemory = false,
-            memoryTtlDays = (data[KEY_MEMORY_TTL_DAYS] ?: 1).coerceIn(1, 365),
+            memoryTtlDays = (data[KEY_MEMORY_TTL_DAYS] ?: memoryTtlDays()).coerceIn(1, 365),
             allowNotificationContext = data[KEY_ALLOW_NOTIF_CTX] ?: false,
             requireSmsConfirmation = data[KEY_REQUIRE_SMS_CONFIRM] ?: true,
             requireCallConfirmation = data[KEY_REQUIRE_CALL_CONFIRM] ?: true,
@@ -315,6 +370,8 @@ class LocalSettingsRepository(context: Context) {
 
     private companion object {
         val KEY_USER_DISPLAY_NAME = stringPreferencesKey("user_display_name")
+        val KEY_ASSISTANT_NAME = stringPreferencesKey("assistant_name")
+        val KEY_APP_UI_LANGUAGE = stringPreferencesKey("app_ui_language")
         val KEY_LANGUAGE = stringPreferencesKey("language")
         val KEY_LANGUAGE_AUTO_DETECT = booleanPreferencesKey("language_auto_detect")
         val KEY_WAKE_PHRASE = stringPreferencesKey("wake_phrase")
@@ -323,6 +380,7 @@ class LocalSettingsRepository(context: Context) {
         val KEY_VOICE_PITCH = floatPreferencesKey("voice_pitch")
         val KEY_VOICE_VOLUME = floatPreferencesKey("voice_volume")
         val KEY_AUTO_SPEAK_CHAT = booleanPreferencesKey("auto_speak_chat_replies")
+        val KEY_PERSONALITY_MODE = stringPreferencesKey("personality_mode")
         val KEY_OPERATING_MODE = stringPreferencesKey("operating_mode")
         val KEY_AI_PROVIDER = stringPreferencesKey("ai_provider_mode")
         val KEY_AI_SPEED_PROFILE = stringPreferencesKey("ai_speed_profile")
@@ -334,6 +392,9 @@ class LocalSettingsRepository(context: Context) {
         val KEY_FLOATING_ASSISTANT = booleanPreferencesKey("floating_assistant")
         val KEY_CONTINUOUS_LISTENING = booleanPreferencesKey("continuous_listening")
         val KEY_AMBIENT_EDGE_GLOW = booleanPreferencesKey("ambient_edge_glow")
+        val KEY_LONG_TERM_MEMORY = booleanPreferencesKey("long_term_memory_enabled")
+        val KEY_ENCRYPT_LONG_TERM = booleanPreferencesKey("encrypt_long_term_memory")
+        val KEY_AUTO_RESEARCH_CITATIONS = booleanPreferencesKey("auto_research_citations")
         val KEY_CLOUD_SYNC = booleanPreferencesKey("cloud_sync_enabled")
         val KEY_ENCRYPT_CLOUD = booleanPreferencesKey("encrypt_cloud_memory")
         val KEY_MEMORY_TTL_DAYS = intPreferencesKey("memory_ttl_days")

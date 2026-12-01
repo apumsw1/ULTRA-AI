@@ -18,7 +18,7 @@ class ContextManager(private val memoryManager: MemoryManager) {
     @Volatile
     var lastTopic: String? = null
 
-    suspend fun getRecentHistoryPairs(limit: Int = 8): List<Pair<String, String>> {
+    suspend fun getRecentHistoryPairs(limit: Int = 10): List<Pair<String, String>> {
         return memoryManager.getRecentConversation(limit).map { it.role to it.content }
     }
 
@@ -30,8 +30,8 @@ class ContextManager(private val memoryManager: MemoryManager) {
         }
     }
 
-    suspend fun buildMemorySummary(): String {
-        val memories = memoryManager.getPromptContextMemories(6)
+    suspend fun buildMemorySummary(queryHint: String = ""): String {
+        val memories = memoryManager.getPromptContextMemories(limit = 7, queryHint = queryHint)
         val parts = mutableListOf<String>()
         lastActiveApp?.let { parts.add("Recent app focus: $it") }
         lastTopic?.let { parts.add("Recent topic: $it") }

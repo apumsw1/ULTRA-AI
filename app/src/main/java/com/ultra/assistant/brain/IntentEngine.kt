@@ -8,6 +8,9 @@ class IntentEngine {
         val norm = CommandParser.normalize(cleaned)
         val lang = detectLanguage(cleaned)
         val category = when {
+            isVoiceOrPersonalityConfig(norm) -> IntentCategory.VOICE_CONFIG
+            isDeepResearchRequest(norm) -> IntentCategory.RESEARCH
+            isMemoryForgetRequest(norm) -> IntentCategory.MEMORY_FORGET
             isCompoundAction(cleaned) -> IntentCategory.SCREEN_ACTION
             containsAny(
                 norm,
@@ -52,8 +55,12 @@ class IntentEngine {
                     "home screen", "recent apps", "next page", "next video", "next slide", "go next",
                     "ক্লিক", "টাইপ", "ব্যাক", "স্ক্রল", "হোম", "পরেরটা", "स्क्रॉल", "होम", "बैक"
                 ) -> IntentCategory.SCREEN_ACTION
-            containsAny(norm, "remember that", "মনে রাখ", "याद रखना", "याद रखो") ->
-                IntentCategory.MEMORY_SAVE
+            (norm.lowercase().startsWith("remember ") && !norm.lowercase().startsWith("reminder")) ||
+                containsAny(
+                    norm,
+                    "remember that", "remember my", "save to memory", "save in memory",
+                    "মনে রাখ", "মনে রেখো", "সেভ রাখো", "याद रखना", "याद रखो"
+                ) -> IntentCategory.MEMORY_SAVE
             containsAny(norm, "search youtube", "youtube for", "ইউটিউবে সার্চ", "ইউটিউব সার্চ", "यूट्यूब पर खोजो", "यूट्यूब सर्च") ->
                 IntentCategory.YOUTUBE_SEARCH
             containsAny(norm, "গান", "song", "music", "youtube music", "गाना") ->
@@ -72,17 +79,59 @@ class IntentEngine {
         terms.any { text.contains(it, ignoreCase = true) }
 
     companion object {
+        fun isVoiceOrPersonalityConfig(norm: String): Boolean {
+            val lower = norm.lowercase()
+            val voiceKeywords = listOf(
+                "female voice", "male voice", "girl voice", "boy voice", "woman voice", "man voice",
+                "change voice", "switch voice", "change your voice", "switch your voice",
+                "মেয়ে ভয়েস", "মেয়ের ভয়েস", "মেয়ে কণ্ঠ", "ছেলে ভয়েস", "ছেলের ভয়েস", "ছেলে কণ্ঠ",
+                "ভয়েস চেঞ্জ", "ভয়েস পরিবর্তন", "কণ্ঠ পরিবর্তন", "ভয়েস বদলাও",
+                "लड़की की आवाज", "लड़के की आवाज", "आवाज बदलो", "फीमेल वॉइस", "मेल वॉइस",
+                "speak faster", "speak slower", "talk faster", "talk slower", "voice speed",
+                "দ্রুত বলো", "ধীরে বলো", "আস্তে বলো", "तेज बोलो", "धीरे बोलो",
+                "jarvis mode", "professional mode", "friendly mode", "technical mode", "research mode", "simple mode",
+                "call yourself ", "rename yourself "
+            )
+            return voiceKeywords.any { lower.contains(it) } ||
+                ((lower.contains("voice") || lower.contains("ভয়েস") || lower.contains("आवाज")) &&
+                    listOf("male", "female", "girl", "boy", "faster", "slower", "ছেলে", "মেয়ে", "মেয়ে", "নারী", "পুরুষ", "लड़की", "लड़के", "চেঞ্জ", "বদলা").any { lower.contains(it) })
+        }
+
+        fun isDeepResearchRequest(norm: String): Boolean {
+            val lower = norm.lowercase()
+            return listOf(
+                "deep research", "research on ", "research about ", "technical research",
+                "comparative research", "repository analysis", "analyze github repo",
+                "গভীর গবেষণা", "ডিপ রিসার্চ", "রিসার্চ করো", "গবেষণা করো", "रिसर्च करो", "गहन रिसर्च"
+            ).any { lower.contains(it) }
+        }
+
+        fun isMemoryForgetRequest(norm: String): Boolean {
+            val lower = norm.lowercase()
+            return lower.startsWith("forget ") ||
+                listOf(
+                    "forget that", "forget about", "forget my", "delete memory", "remove memory", "clear memory about",
+                    "ভুলে যাও", "মেমোরি মুছো", "भूल जाओ", "याददाश्त मिटाओ"
+                ).any { lower.contains(it) }
+        }
+
         fun detectLanguage(input: String): String {
             val lower = input.lowercase()
+            val hasBn = input.any { it in '\u0980'..'\u09FF' }
+            val hasHi = input.any { it in '\u0900'..'\u097F' }
+            val hasLatin = input.any { it in 'a'..'z' || it in 'A'..'Z' }
+            val banglish = listOf("kholo", "koro", "kore", "korbo", "bhalo", "amar", "tumi", "kemone", "kemon", "thamo", "naam", "bhule", "mone").any {
+                Regex("\\b$it\\b").containsMatchIn(lower)
+            }
+            val hinglish = listOf("kya", "kaise", "karo", "chalu", "band", "mera", "awaaz", "bhool").any {
+                Regex("\\b$it\\b").containsMatchIn(lower)
+            }
             return when {
-                input.any { it in '\u0980'..'\u09FF' } -> "bn"
-                input.any { it in '\u0900'..'\u097F' } -> "hi"
-                listOf("kholo", "koro", "kore", "korbo", "bhalo", "amar", "tumi", "kemone", "kemon", "thamo", "naam").any {
-                    Regex("\\b$it\\b").containsMatchIn(lower)
-                } -> "bn"
-                listOf("kya", "kaise", "karo", "chalu", "band", "mera").any {
-                    Regex("\\b$it\\b").containsMatchIn(lower)
-                } -> "hi"
+                hasBn -> "bn"
+                hasHi -> "hi"
+                banglish -> "bn"
+                hinglish -> "hi"
+                hasLatin -> "en"
                 else -> "en"
             }
         }

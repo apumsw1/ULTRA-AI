@@ -12,9 +12,14 @@ import com.ultra.assistant.control.NotificationRepository
 import com.ultra.assistant.control.PhoneContactsController
 import com.ultra.assistant.control.ScreenController
 import com.ultra.assistant.control.SmsController
+import com.ultra.assistant.data.AssistantPersonality
 import com.ultra.assistant.data.LocalSettingsRepository
+import com.ultra.assistant.data.NetworkMonitor
+import com.ultra.assistant.data.VoiceGender
 import com.ultra.assistant.memory.MemoryManager
 import com.ultra.assistant.permissions.PermissionManager
+import com.ultra.assistant.research.ResearchEngine
+import com.ultra.assistant.research.ResearchMode
 import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import org.json.JSONObject
@@ -22,7 +27,8 @@ import org.json.JSONObject
 class ToolRegistry(
     context: Context,
     private val memoryManager: MemoryManager,
-    private val settingsRepository: LocalSettingsRepository = LocalSettingsRepository(context)
+    private val settingsRepository: LocalSettingsRepository = LocalSettingsRepository(context),
+    private val researchEngine: ResearchEngine = ResearchEngine(context, settingsRepository, NetworkMonitor(context))
 ) {
     private val appContext = context.applicationContext
     private val appController = AppController(appContext)
@@ -56,7 +62,10 @@ class ToolRegistry(
         SearchWebTool(),
         GetDeviceInformationTool(),
         CreateReminderTool(),
-        ManageApprovedAutomationTool()
+        ManageApprovedAutomationTool(),
+        ConfigureAssistantVoiceTool(),
+        ManageMemoryTool(),
+        DeepResearchTool()
     ).associateBy { it.id }
 
     fun allTools(): List<UltraTool> = tools.values.toList()
@@ -729,6 +738,166 @@ class ToolRegistry(
             val rules = memoryManager.getEnabledAutomationRules()
             val text = if (rules.isEmpty()) "No enabled automation rules." else rules.joinToString("; ") { "${it.name} (${it.actionTool})" }
             return ToolExecutionResult(id, true, "Listed ${rules.size} enabled automation(s).", text)
+        }
+    }
+
+    private inner class ConfigureAssistantVoiceTool : UltraTool {
+        override val id = "configure_assistant_voice"
+        override val title = "Configure Voice & Personality"
+        override val description = "Change assistant TTS voice gender ('female'/'male'), speed, pitch, personality mode, or assistant name."
+        override val parameters = listOf(
+            ToolParamSpec("voiceGender", "string", "Optional: 'female' or 'male'", required = false),
+            ToolParamSpec("voiceSpeed", "number", "Optional speech rate 0.75..1.35", required = false),
+            ToolParamSpec("voicePitch", "number", "Optional voice pitch 0.75..1.35", required = false),
+            ToolParamSpec("personalityMode", "string", "Optional: jarvis, professional, friendly, technical, research, simple", required = false),
+            ToolParamSpec("assistantName", "string", "Optional custom assistant name", required = false)
+        )
+        override val requiredPermissions = emptyList<PermissionRequirement>()
+        override val riskLevel = RiskLevel.LOW
+
+        override fun validateArgs(args: Map<String, String>): String? {
+            val anySet = listOf("voiceGender", "voiceSpeed", "voicePitch", "personalityMode", "assistantName")
+                .any { !args[it].isNullOrBlank() }
+            if (!anySet) return "Specify at least one voice or personality parameter to update."
+            val rawGender = args["voiceGender"]?.trim()?.lowercase().orEmpty()
+            if (rawGender.isNotEmpty() && rawGender !in setOf("male", "boy", "man", "female", "girl", "woman")) {
+                return "Invalid voiceGender '$rawGender'. Expected 'female' or 'male'."
+            }
+            val rawPersonality = args["personalityMode"]?.trim()?.uppercase().orEmpty()
+            if (rawPersonality.isNotEmpty() && enumValues<AssistantPersonality>().none { it.name == rawPersonality }) {
+                return "Invalid personalityMode '$rawPersonality'."
+            }
+            return null
+        }
+
+        override suspend fun execute(args: Map<String, String>): ToolExecutionResult {
+            val gender = args["voiceGender"]?.trim()?.lowercase()?.let {
+                when (it) {
+                    "male", "boy", "man" -> VoiceGender.MALE
+                    "female", "girl", "woman" -> VoiceGender.FEMALE
+                    else -> null
+                }
+            }
+            val speed = args["voiceSpeed"]?.toFloatOrNull()?.coerceIn(0.75f, 1.35f)
+            val pitch = args["voicePitch"]?.toFloatOrNull()?.coerceIn(0.75f, 1.35f)
+            val personality = args["personalityMode"]?.trim()?.uppercase()?.let { p ->
+                enumValues<AssistantPersonality>().firstOrNull { it.name == p }
+            }
+            val customName = args["assistantName"]?.trim()?.take(30)?.takeIf { it.isNotBlank() }
+
+            settingsRepository.updateSettings { current ->
+                current.copy(
+                    voiceGender = gender ?: current.voiceGender,
+                    voiceSpeed = speed ?: current.voiceSpeed,
+                    voicePitch = pitch ?: current.voicePitch,
+                    personalityMode = personality ?: current.personalityMode,
+                    assistantName = customName ?: current.assistantName
+                )
+            }
+            val changes = buildList {
+                gender?.let { add("voice=${it.label}") }
+                speed?.let { add("speed=$it") }
+                pitch?.let { add("pitch=$it") }
+                personality?.let { add("personality=${it.label}") }
+                customName?.let { add("name=$it") }
+            }.joinToString(", ")
+            return ToolExecutionResult(id, true, "Updated assistant configuration ($changes).", "voice_updated")
+        }
+    }
+
+    private inner class ManageMemoryTool : UltraTool {
+        override val id = "manage_memory"
+        override val title = "Manage Memory"
+        override val description = "Save, search, list, or forget user-permitted non-sensitive memories."
+        override val parameters = listOf(
+            ToolParamSpec("operation", "string", "'save', 'search', 'forget', or 'list'", required = true),
+            ToolParamSpec("category", "string", "PREFERENCE, INSTRUCTION, PROJECT, KNOWLEDGE, HABIT, CONTEXT", required = false),
+            ToolParamSpec("title", "string", "Short non-sensitive memory title", required = false),
+            ToolParamSpec("content", "string", "Memory detail to remember", required = false),
+            ToolParamSpec("query", "string", "Search or forget query", required = false)
+        )
+        override val requiredPermissions = emptyList<PermissionRequirement>()
+        override val riskLevel = RiskLevel.LOW
+
+        override fun validateArgs(args: Map<String, String>): String? {
+            val op = args["operation"]?.trim()?.lowercase().orEmpty()
+            return if (op !in setOf("save", "search", "forget", "list")) {
+                "Invalid or missing 'operation' (expected save, search, forget, or list)."
+            } else null
+        }
+
+        override suspend fun execute(args: Map<String, String>): ToolExecutionResult {
+            return when (args["operation"]?.trim()?.lowercase()) {
+                "save" -> {
+                    val content = args["content"].orEmpty().ifBlank { args["query"].orEmpty() }.trim()
+                    val title = args["title"].orEmpty().trim().ifBlank { content.take(36) }
+                    val category = args["category"].orEmpty().ifBlank { "PREFERENCE" }
+                    val ok = memoryManager.saveMemory(category, title, content, source = "user")
+                    if (ok) {
+                        ToolExecutionResult(id, true, "Remembered: $content")
+                    } else {
+                        ToolExecutionResult(id, false, "Blocked by Privacy Guard: sensitive secrets, passwords, or OTPs cannot be stored.")
+                    }
+                }
+                "forget" -> {
+                    val q = args["query"].orEmpty().ifBlank { args["content"].orEmpty() }.trim()
+                    val count = memoryManager.forgetMatching(q)
+                    ToolExecutionResult(
+                        id,
+                        true,
+                        if (count > 0) "Forgot $count matching memory item(s)." else "No stored memory matched '$q'."
+                    )
+                }
+                "search", "list" -> {
+                    val q = args["query"].orEmpty().trim()
+                    val hits = memoryManager.searchMemories(q, 6)
+                    val summary = if (hits.isEmpty()) {
+                        "No stored memories matched."
+                    } else {
+                        hits.joinToString("\n") { "- [${it.category}] ${it.title}: ${it.content}" }
+                    }
+                    ToolExecutionResult(id, true, "Found ${hits.size} memory item(s).", summary)
+                }
+                else -> ToolExecutionResult(id, false, "Unsupported memory operation.")
+            }
+        }
+    }
+
+    private inner class DeepResearchTool : UltraTool {
+        override val id = "deep_research"
+        override val title = "Deep Research"
+        override val description = "Conduct multi-source online research with verified citations and structured findings."
+        override val parameters = listOf(
+            ToolParamSpec("query", "string", "Topic or question to research", required = true),
+            ToolParamSpec("mode", "string", "quick, deep, technical, comparative, repository, continuous", required = false)
+        )
+        override val requiredPermissions = emptyList<PermissionRequirement>()
+        override val riskLevel = RiskLevel.LOW
+
+        override suspend fun execute(args: Map<String, String>): ToolExecutionResult {
+            val query = args["query"].orEmpty().trim()
+            val modeName = args["mode"]?.trim()?.uppercase().orEmpty()
+            val mode = enumValues<ResearchMode>().firstOrNull { it.name == modeName } ?: ResearchMode.DEEP
+            val lang = settingsRepository.language()
+            val res = researchEngine.conductResearch(query, mode, lang)
+            return res.fold(
+                onSuccess = { report ->
+                    val citationsBrief = if (report.citations.isNotEmpty()) {
+                        "\nSources: " + report.citations.take(3).joinToString(" | ") { "${it.title} (${it.url})" }
+                    } else ""
+                    val full = buildString {
+                        append(report.executiveSummary)
+                        if (report.detailedFindings.isNotBlank()) {
+                            append("\n\n").append(report.detailedFindings.take(900))
+                        }
+                        append(citationsBrief)
+                    }
+                    ToolExecutionResult(id, true, report.executiveSummary, full)
+                },
+                onFailure = { err ->
+                    ToolExecutionResult(id, false, err.message ?: "Research failed.")
+                }
+            )
         }
     }
 }

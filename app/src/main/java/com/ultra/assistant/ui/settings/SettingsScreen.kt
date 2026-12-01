@@ -56,6 +56,7 @@ import com.ultra.assistant.control.DeviceInfoReport
 import com.ultra.assistant.data.AiOperatingMode
 import com.ultra.assistant.data.AiProviderMode
 import com.ultra.assistant.data.AiSpeedProfile
+import com.ultra.assistant.data.AssistantPersonality
 import com.ultra.assistant.data.ChatBackgroundStyle
 import com.ultra.assistant.data.UltraSettings
 import com.ultra.assistant.data.UltraThemeStyle
@@ -63,16 +64,20 @@ import com.ultra.assistant.data.VoiceGender
 import com.ultra.assistant.memory.ConversationSessionEntity
 import com.ultra.assistant.memory.MemoryRecordEntity
 import com.ultra.assistant.permissions.PermissionAuditSnapshot
+import com.ultra.assistant.ui.AppStrings
+import com.ultra.assistant.ui.UiCopy
 import com.ultra.assistant.ui.components.HudCard
 import com.ultra.assistant.ui.components.StatusPill
 import com.ultra.assistant.ui.theme.AmberWarning
 import com.ultra.assistant.ui.theme.ArcCyan
 import com.ultra.assistant.ui.theme.CrimsonAlert
 import com.ultra.assistant.ui.theme.EmeraldVerified
+import com.ultra.assistant.ui.theme.NeuralViolet
 import com.ultra.assistant.ui.theme.ObsidianBg
 
 @Composable
 fun SettingsScreen(
+    copy: UiCopy = AppStrings.english,
     isOnline: Boolean,
     isReconnecting: Boolean,
     settings: UltraSettings,
@@ -84,6 +89,10 @@ fun SettingsScreen(
     onlineDiagnostic: String,
     workerHealthStatus: String?,
     onUpdateUserDisplayName: (String) -> Unit,
+    onSelectAppUiLanguage: (String) -> Unit,
+    onUpdatePersonality: (AssistantPersonality, String) -> Unit,
+    onUpdateLongTermMemoryConfig: (Boolean, Boolean, Int, Boolean) -> Unit,
+    onRunRetentionPurge: () -> Unit,
     onUpdateOperatingMode: (AiOperatingMode) -> Unit,
     onUpdateSpeedProfile: (AiSpeedProfile) -> Unit,
     onUpdateAiConfig: (AiProviderMode, String, String, String) -> Unit,
@@ -115,6 +124,7 @@ fun SettingsScreen(
     onOpenSecuritySettings: () -> Unit
 ) {
     var displayNameInput by remember(settings.userDisplayName) { mutableStateOf(settings.userDisplayName) }
+    var assistantNameInput by remember(settings.assistantName) { mutableStateOf(settings.assistantName) }
     var workerUrl by remember(settings.workerEndpoint) { mutableStateOf(settings.workerEndpoint) }
     var workerToken by remember(settings.workerAuthToken) { mutableStateOf(settings.workerAuthToken) }
     var showWorkerToken by remember { mutableStateOf(false) }
@@ -140,7 +150,7 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("AI Brain & Online/Offline Mode", style = MaterialTheme.typography.titleMedium)
+                    Text(copy.settingsAiBrainTitle, style = MaterialTheme.typography.titleMedium)
                     StatusPill(
                         label = when {
                             isReconnecting -> "RECONNECTING"
@@ -155,7 +165,7 @@ fun SettingsScreen(
                     )
                 }
 
-                Text("Operating Mode", style = MaterialTheme.typography.labelMedium, color = ArcCyan)
+                Text(copy.settingsOperatingMode, style = MaterialTheme.typography.labelMedium, color = ArcCyan)
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -321,7 +331,101 @@ fun SettingsScreen(
             }
         }
 
-        // 3, 4, 5, 8, 9. Voice Selection, Speed, Volume, Language, Floating & Continuous Listening, Edge Glow
+        // Dedicated Language Separation + Personality Section
+        item {
+            HudCard {
+                Text(copy.settingsLanguageSectionTitle, style = MaterialTheme.typography.titleMedium)
+
+                Text(copy.settingsAppUiLanguageLabel, style = MaterialTheme.typography.labelMedium, color = ArcCyan)
+                Text(
+                    copy.settingsAppUiLanguageDesc,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("English", "বাংলা", "हिन्दी").forEach { uiLang ->
+                        FilterChip(
+                            selected = settings.appUiLanguage.equals(uiLang, ignoreCase = true),
+                            onClick = { onSelectAppUiLanguage(uiLang) },
+                            label = { Text(uiLang) },
+                            modifier = Modifier.testTag("settings_ui_lang_$uiLang")
+                        )
+                    }
+                }
+
+                Text(copy.settingsVoiceChatLanguageLabel, style = MaterialTheme.typography.labelMedium, color = ArcCyan)
+                Text(
+                    copy.settingsVoiceChatLanguageDesc,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("Auto" to "Auto (Full Mix)", "English" to "English", "বাংলা" to "বাংলা", "हिन्दी" to "हिन्दी").forEach { (value, label) ->
+                        val isSelected = if (value == "Auto") {
+                            settings.language.startsWith("Auto", ignoreCase = true)
+                        } else {
+                            settings.language.equals(value, ignoreCase = true)
+                        }
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { onSelectLanguage(value) },
+                            label = { Text(label) },
+                            modifier = Modifier.testTag("settings_voice_lang_$value")
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            HudCard {
+                Text(copy.settingsPersonalityTitle, style = MaterialTheme.typography.titleMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = assistantNameInput,
+                        onValueChange = { assistantNameInput = it },
+                        label = { Text(copy.settingsAssistantNameLabel) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f).testTag("settings_assistant_name_input")
+                    )
+                    Button(
+                        onClick = { onUpdatePersonality(settings.personalityMode, assistantNameInput) },
+                        modifier = Modifier.height(48.dp).testTag("settings_save_personality_name")
+                    ) {
+                        Text("Save")
+                    }
+                }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AssistantPersonality.entries.forEach { p ->
+                        FilterChip(
+                            selected = settings.personalityMode == p,
+                            onClick = { onUpdatePersonality(p, assistantNameInput) },
+                            label = { Text(p.label) }
+                        )
+                    }
+                }
+                Text(
+                    settings.personalityMode.tagline,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NeuralViolet
+                )
+            }
+        }
+
+        // 3, 4, 5, 8, 9. Voice Selection, Speed, Volume, Floating & Continuous Listening, Edge Glow
         item {
             HudCard {
                 Row(
@@ -329,7 +433,7 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Voice & Conversation Controls", style = MaterialTheme.typography.titleMedium)
+                    Text(copy.settingsVoiceControlsTitle, style = MaterialTheme.typography.titleMedium)
                     OutlinedButton(
                         onClick = onTestVoice,
                         modifier = Modifier
@@ -341,27 +445,13 @@ fun SettingsScreen(
                     }
                 }
 
-                Text("Voice Personality", style = MaterialTheme.typography.labelMedium, color = ArcCyan)
+                Text(copy.settingsVoiceGenderLabel, style = MaterialTheme.typography.labelMedium, color = ArcCyan)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     VoiceGender.entries.forEach { gender ->
                         FilterChip(
                             selected = settings.voiceGender == gender,
                             onClick = { onUpdateVoiceGender(gender) },
                             label = { Text(gender.label) }
-                        )
-                    }
-                }
-
-                Text("Assistant Language", style = MaterialTheme.typography.labelMedium, color = ArcCyan)
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf("Auto", "English", "বাংলা", "हिन्दी").forEach { lang ->
-                        FilterChip(
-                            selected = settings.language.equals(lang, ignoreCase = true),
-                            onClick = { onSelectLanguage(lang) },
-                            label = { Text(lang) }
                         )
                     }
                 }
@@ -615,12 +705,12 @@ fun SettingsScreen(
             }
         }
 
-        // 16 & 17. Privacy, Profile Name & Ephemeral Session Controls
+        // 16 & 17. Dual-Tier Memory, Encryption, Privacy & Ephemeral Session Controls
         item {
             HudCard {
-                Text("Privacy & Profile (Only Name Saved)", style = MaterialTheme.typography.titleMedium)
+                Text(copy.settingsMemoryPrivacyTitle, style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Chat history, personal memory, voice recordings, and cloud sync are disabled. Temporary session context is kept only in RAM and cleared when you close the app.",
+                    "Active chats stay RAM-only. Opt-in Long-Term Memories stay local on device with AES-256-GCM encryption and PrivacyGuard secret filtering. Cloud sync stays disabled.",
                     style = MaterialTheme.typography.bodySmall,
                     color = EmeraldVerified
                 )
@@ -633,7 +723,7 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = displayNameInput,
                         onValueChange = { displayNameInput = it },
-                        label = { Text("Your Name (Only Permanent Data)") },
+                        label = { Text("Your Name") },
                         singleLine = true,
                         modifier = Modifier
                             .weight(1f)
@@ -646,6 +736,44 @@ fun SettingsScreen(
                             .testTag("settings_save_name_button")
                     ) {
                         Text("Save")
+                    }
+                }
+
+                SettingsSwitchRow(
+                    label = "Enable Local Long-Term Memory (Preferences & Facts)",
+                    checked = settings.longTermMemoryEnabled,
+                    onCheckedChange = {
+                        onUpdateLongTermMemoryConfig(it, settings.encryptLongTermMemory, settings.memoryTtlDays, settings.autoResearchCitations)
+                    }
+                )
+                SettingsSwitchRow(
+                    label = "Encrypt Long-Term Memory (AES-256-GCM Keystore)",
+                    checked = settings.encryptLongTermMemory,
+                    onCheckedChange = {
+                        onUpdateLongTermMemoryConfig(settings.longTermMemoryEnabled, it, settings.memoryTtlDays, settings.autoResearchCitations)
+                    }
+                )
+                SettingsSwitchRow(
+                    label = "Include Live Research Citations",
+                    checked = settings.autoResearchCitations,
+                    onCheckedChange = {
+                        onUpdateLongTermMemoryConfig(settings.longTermMemoryEnabled, settings.encryptLongTermMemory, settings.memoryTtlDays, it)
+                    }
+                )
+
+                Text("Memory Retention (TTL)", style = MaterialTheme.typography.labelMedium, color = ArcCyan)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(7, 30, 90, 365).forEach { days ->
+                        FilterChip(
+                            selected = settings.memoryTtlDays == days,
+                            onClick = {
+                                onUpdateLongTermMemoryConfig(settings.longTermMemoryEnabled, settings.encryptLongTermMemory, days, settings.autoResearchCitations)
+                            },
+                            label = { Text("${days}d") }
+                        )
                     }
                 }
 
@@ -664,7 +792,7 @@ fun SettingsScreen(
                     }
                 )
                 Text(
-                    "Active RAM sessions: ${sessions.size} | Cloud Sync: Disabled | Voice Storage: Disabled",
+                    "Active RAM sessions: ${sessions.size} | Stored memories: ${memories.size} | Cloud Sync: Disabled",
                     style = MaterialTheme.typography.labelMedium,
                     color = ArcCyan
                 )
@@ -679,15 +807,23 @@ fun SettingsScreen(
                         Text("New Session")
                     }
                     OutlinedButton(
-                        onClick = onClearAllMemories,
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = CrimsonAlert),
+                        onClick = onRunRetentionPurge,
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
-                            .testTag("clear_all_memories_button")
                     ) {
-                        Text("Clear Session")
+                        Text("Purge Expired")
                     }
+                }
+                OutlinedButton(
+                    onClick = onClearAllMemories,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = CrimsonAlert),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("clear_all_memories_button")
+                ) {
+                    Text("Clear Session & Notes")
                 }
             }
         }
@@ -700,7 +836,10 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(mem.title, style = MaterialTheme.typography.titleMedium)
-                    StatusPill(label = "RAM ONLY", color = ArcCyan)
+                    StatusPill(
+                        label = if (mem.encrypted) "AES-GCM" else if (mem.id.startsWith("tmp_")) "RAM ONLY" else "LOCAL",
+                        color = if (mem.encrypted) EmeraldVerified else ArcCyan
+                    )
                 }
                 Text(mem.content, style = MaterialTheme.typography.bodyMedium)
                 OutlinedButton(onClick = { onDeleteMemory(mem.id) }, modifier = Modifier.height(48.dp)) {

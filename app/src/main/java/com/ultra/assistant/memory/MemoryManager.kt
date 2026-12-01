@@ -12,15 +12,18 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.UUID
 
 /**
- * Privacy-first session MemoryManager:
- * - Conversation history, temporary notes, and tool audit entries live strictly in bounded RAM
- *   and are never written to Room disk or Firestore cloud sync.
- * - Legacy disk rows in memories / conversations / audit_logs are purged on startup.
- * - Only non-sensitive user-configured AutomationRuleEntity schedules persist locally in Room.
+ * Dual-tier MemoryManager:
+ * 1. Short-Term Memory (RAM-only): Active session conversation turns, session list, and tool audit logs
+ *    remain bounded in RAM and clear when the app session closes (never leaked to cloud).
+ * 2. Long-Term Memory (Opt-in Local Room + FTS4 + Semantic Vector Index):
+ *    When `longTermMemoryEnabled` is true, user preferences, instructions, projects, and explicit
+ *    "remember" items persist locally in Room with optional AES-256-GCM encryption via MemoryCrypto.
+ *    PrivacyGuard strictly blocks passwords, OTPs, API tokens, and SMS/notification sources.
  */
 class MemoryManager(
     context: Context,
@@ -29,7 +32,7 @@ class MemoryManager(
     private val cloudSync: CloudSyncRepository? = null
 ) {
     private val db = UltraDatabase.getInstance(context)
-    private val legacyMemoryDao = db.memoryDao()
+    private val memoryDao = db.memoryDao()
     private val legacyConversationDao = db.conversationDao()
     private val legacyAuditLogDao = db.auditLogDao()
     private val automationRuleDao = db.automationRuleDao()
@@ -40,7 +43,15 @@ class MemoryManager(
     val activeSessionIdFlow: StateFlow<String> = _activeSessionId.asStateFlow()
 
     private val _ephemeralMemories = MutableStateFlow<List<MemoryRecordEntity>>(emptyList())
-    val memoriesFlow: Flow<List<MemoryRecordEntity>> = _ephemeralMemories.asStateFlow()
+
+    val memoriesFlow: Flow<List<MemoryRecordEntity>> = combine(
+        memoryDao.observeAll(),
+        _ephemeralMemories
+    ) { persisted, ephemeral ->
+        val decryptedPersisted = persisted.map { decryptRecordIfNeeded(it) }
+        val seenIds = decryptedPersisted.map { it.id }.toSet()
+        decryptedPersisted + ephemeral.filterNot { it.id in seenIds }
+    }
 
     private val _ephemeralSessions = MutableStateFlow<List<ConversationSessionEntity>>(emptyList())
     val sessionsFlow: Flow<List<ConversationSessionEntity>> = _ephemeralSessions.asStateFlow()
@@ -60,13 +71,13 @@ class MemoryManager(
 
     init {
         ioScope.launch {
-            purgeLegacyDiskStorage()
+            purgeLegacySessionTables()
+            purgeExpiredMemories()
         }
     }
 
-    private suspend fun purgeLegacyDiskStorage() {
+    private suspend fun purgeLegacySessionTables() {
         runCatching {
-            legacyMemoryDao.clearAll()
             legacyConversationDao.clearAll()
             legacyConversationDao.clearAllSessions()
             legacyAuditLogDao.clearAll()
@@ -78,7 +89,7 @@ class MemoryManager(
         val now = System.currentTimeMillis()
         val session = ConversationSessionEntity(
             id = newId,
-            title = "Temporary Session",
+            title = "Active Session",
             createdAtMillis = now,
             updatedAtMillis = now
         )
@@ -101,52 +112,204 @@ class MemoryManager(
     }
 
     /**
-     * Stores only temporary RAM-only context for the active app run.
-     * Permanently storing personal memories, chats, or cloud memory is disabled.
+     * Saves a memory item after PrivacyGuard filtering and deduplication/contradiction resolution.
+     * Persists to Room when `longTermMemoryEnabled` is true (unless category is `SESSION_NOTE` and persistent=false),
+     * otherwise stores safely in bounded session RAM.
      */
     suspend fun saveMemory(
         category: String,
         title: String,
         content: String,
         source: String = "user",
-        ttlDaysOverride: Int? = null
+        ttlDaysOverride: Int? = null,
+        importance: Int = 6,
+        persistent: Boolean = settingsRepository.longTermMemoryEnabled(),
+        pinned: Boolean = false
     ): Boolean {
         if (!PrivacyGuard.isEligibleForAutoMemory(source, content)) {
             return false
         }
         val now = System.currentTimeMillis()
-        val safeTitle = PrivacyGuard.redact(title).trim().take(80)
-        val safeContent = PrivacyGuard.redact(content).trim().take(400)
+        val safeTitle = PrivacyGuard.redact(title).trim().take(80).ifBlank { "Memory" }
+        val safeContent = PrivacyGuard.redact(content).trim().take(500)
         if (safeContent.isBlank()) return false
 
-        val record = MemoryRecordEntity(
-            id = "tmp_${UUID.randomUUID().toString().replace("-", "").take(12)}",
-            category = category.ifBlank { "session_note" },
-            title = safeTitle.ifBlank { "Session Context" },
-            content = safeContent,
-            createdAtMillis = now,
-            expiresAtMillis = 0L,
-            syncedToCloud = false
+        val normalizedCategory = category.trim().uppercase().ifBlank { "KNOWLEDGE" }
+        val vectorStr = MemorySemanticIndex.serializeVector(
+            MemorySemanticIndex.embed("$safeTitle $safeContent")
         )
-        _ephemeralMemories.value = (listOf(record) + _ephemeralMemories.value).take(MAX_SESSION_NOTES)
+
+        if (!persistent || !settingsRepository.longTermMemoryEnabled()) {
+            val ramExisting = _ephemeralMemories.value.map { it to it.content }
+            val dup = MemorySemanticIndex.findDuplicateOrContradiction(ramExisting, normalizedCategory, safeTitle, safeContent)
+            val record = MemoryRecordEntity(
+                id = dup?.id ?: "tmp_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                category = normalizedCategory,
+                title = safeTitle,
+                content = safeContent,
+                createdAtMillis = dup?.createdAtMillis ?: now,
+                expiresAtMillis = 0L,
+                syncedToCloud = false,
+                importance = importance.coerceIn(1, 10),
+                accessCount = (dup?.accessCount ?: 0) + 1,
+                lastAccessedMillis = now,
+                updatedAtMillis = now,
+                embeddingVector = vectorStr,
+                encrypted = false,
+                confidence = 0.9f,
+                pinned = pinned || (dup?.pinned == true)
+            )
+            _ephemeralMemories.value = (listOf(record) + _ephemeralMemories.value.filterNot { it.id == record.id })
+                .take(MAX_SESSION_NOTES)
+            return true
+        }
+
+        val currentRows = memoryDao.getActiveMemories(now, 150)
+        val decryptedRows = currentRows.map { row ->
+            val plain = decryptRecordIfNeeded(row)
+            row to plain.content
+        }
+        val existingMatch = MemorySemanticIndex.findDuplicateOrContradiction(
+            existing = decryptedRows,
+            newCategory = normalizedCategory,
+            newTitle = safeTitle,
+            newContent = safeContent
+        )
+
+        val ttlDays = (ttlDaysOverride ?: settingsRepository.memoryTtlDays()).coerceIn(0, 3650)
+        val expiresAt = if (ttlDaysOverride == 0 || pinned) 0L else now + ttlDays.toLong() * 86_400_000L
+        val shouldEncrypt = settingsRepository.encryptLongTermMemory()
+        val storedContent = if (shouldEncrypt) MemoryCrypto.encrypt(safeContent) else safeContent
+
+        val entity = MemoryRecordEntity(
+            id = existingMatch?.id ?: "mem_${UUID.randomUUID().toString().replace("-", "").take(14)}",
+            category = normalizedCategory,
+            title = safeTitle,
+            content = storedContent,
+            createdAtMillis = existingMatch?.createdAtMillis ?: now,
+            expiresAtMillis = expiresAt,
+            syncedToCloud = false,
+            importance = maxOf(importance.coerceIn(1, 10), existingMatch?.importance ?: 5),
+            accessCount = (existingMatch?.accessCount ?: 0) + 1,
+            lastAccessedMillis = now,
+            updatedAtMillis = now,
+            embeddingVector = vectorStr,
+            encrypted = shouldEncrypt,
+            confidence = 0.92f,
+            pinned = pinned || (existingMatch?.pinned == true)
+        )
+        memoryDao.upsert(entity)
         return true
     }
 
-    suspend fun getPromptContextMemories(limit: Int = 8): List<MemoryRecordEntity> {
-        return _ephemeralMemories.value.take(limit.coerceIn(1, MAX_SESSION_NOTES))
+    /**
+     * Hybrid search combining FTS4 lexical index + 64-dim semantic vector cosine similarity
+     * + importance + recency decay + pin priority.
+     */
+    suspend fun searchMemories(query: String, limit: Int = 8): List<MemoryRecordEntity> {
+        val now = System.currentTimeMillis()
+        val cleanQuery = query.trim()
+        val persistedRows = memoryDao.getActiveMemories(now, 150)
+        val ftsMatchedIds = if (cleanQuery.isNotBlank()) {
+            val ftsQuery = MemorySemanticIndex.buildSafeFtsQuery(cleanQuery)
+            if (ftsQuery.isNotBlank()) {
+                runCatching { memoryDao.searchFts(ftsQuery, now, 30).map { it.id }.toSet() }.getOrDefault(emptySet())
+            } else emptySet()
+        } else emptySet()
+
+        val allRecords = (persistedRows.map { decryptRecordIfNeeded(it) } + _ephemeralMemories.value)
+            .distinctBy { it.id }
+
+        if (cleanQuery.isBlank()) {
+            return allRecords
+                .sortedWith(compareByDescending<MemoryRecordEntity> { it.pinned }.thenByDescending { it.importance }.thenByDescending { it.updatedAtMillis })
+                .take(limit.coerceIn(1, 30))
+        }
+
+        val queryVec = MemorySemanticIndex.embed(cleanQuery)
+        val ranked = allRecords
+            .map { rec ->
+                val score = MemorySemanticIndex.hybridScore(
+                    query = cleanQuery,
+                    queryVec = queryVec,
+                    record = rec,
+                    plainContent = rec.content,
+                    nowMillis = now,
+                    ftsMatched = rec.id in ftsMatchedIds
+                )
+                rec to score
+            }
+            .filter { it.second > 0.18 || it.first.pinned }
+            .sortedByDescending { it.second }
+            .take(limit.coerceIn(1, 30))
+            .map { it.first }
+
+        ranked.forEach { rec ->
+            if (!rec.id.startsWith("tmp_")) {
+                runCatching { memoryDao.markAccessed(rec.id, now) }
+            }
+        }
+        return ranked
+    }
+
+    suspend fun getPromptContextMemories(limit: Int = 8, queryHint: String = ""): List<MemoryRecordEntity> {
+        return if (queryHint.isNotBlank()) {
+            searchMemories(queryHint, limit)
+        } else {
+            val now = System.currentTimeMillis()
+            val persisted = memoryDao.getActiveMemories(now, limit.coerceIn(1, 20))
+                .map { decryptRecordIfNeeded(it) }
+            (persisted + _ephemeralMemories.value).distinctBy { it.id }.take(limit.coerceIn(1, 20))
+        }
+    }
+
+    suspend fun forgetMatching(query: String): Int {
+        val clean = query.trim().lowercase()
+        if (clean.isBlank()) return 0
+        val now = System.currentTimeMillis()
+        val persisted = memoryDao.getActiveMemories(now, 200).map { decryptRecordIfNeeded(it) }
+        val tokens = MemorySemanticIndex.tokenize(clean)
+        var removed = 0
+        for (rec in persisted) {
+            val hay = "${rec.title} ${rec.content} ${rec.category}".lowercase()
+            val match = hay.contains(clean) || (tokens.isNotEmpty() && tokens.all { hay.contains(it) })
+            if (match) {
+                memoryDao.deleteById(rec.id)
+                removed++
+            }
+        }
+        val beforeRam = _ephemeralMemories.value.size
+        _ephemeralMemories.value = _ephemeralMemories.value.filterNot { rec ->
+            val hay = "${rec.title} ${rec.content}".lowercase()
+            hay.contains(clean) || (tokens.isNotEmpty() && tokens.all { hay.contains(it) })
+        }
+        removed += (beforeRam - _ephemeralMemories.value.size)
+        return removed
+    }
+
+    suspend fun togglePinMemory(id: String) {
+        if (id.startsWith("tmp_")) {
+            _ephemeralMemories.value = _ephemeralMemories.value.map {
+                if (it.id == id) it.copy(pinned = !it.pinned) else it
+            }
+            return
+        }
+        val existing = memoryDao.getById(id) ?: return
+        memoryDao.setPinned(id, !existing.pinned, System.currentTimeMillis())
     }
 
     suspend fun deleteMemory(id: String) {
         _ephemeralMemories.value = _ephemeralMemories.value.filterNot { it.id == id }
+        runCatching { memoryDao.deleteById(id) }
     }
 
     suspend fun clearAllMemories() {
         _ephemeralMemories.value = emptyList()
-        runCatching { legacyMemoryDao.clearAll() }
+        runCatching { memoryDao.clearAll() }
     }
 
     suspend fun purgeExpiredMemories(): Int {
-        return 0
+        return runCatching { memoryDao.purgeExpired(System.currentTimeMillis()) }.getOrDefault(0)
     }
 
     suspend fun recordConversationTurn(
@@ -158,13 +321,13 @@ class MemoryManager(
     ) {
         val sid = _activeSessionId.value
         val now = System.currentTimeMillis()
-        val safeContent = PrivacyGuard.redact(content).take(2000)
+        val safeContent = PrivacyGuard.redact(content).take(2500)
 
         val currentList = _ephemeralMessages.value[sid].orEmpty()
         if (role == "user") {
             val existingSession = _ephemeralSessions.value.firstOrNull { it.id == sid }
-            val title = existingSession?.title?.takeIf { it != "Temporary Session" }
-                ?: safeContent.trim().take(42).ifBlank { "Temporary Session" }
+            val title = existingSession?.title?.takeIf { it != "Active Session" && it != "Temporary Session" }
+                ?: safeContent.trim().take(42).ifBlank { "Active Session" }
             val updatedSession = ConversationSessionEntity(
                 id = sid,
                 title = title,
@@ -234,8 +397,8 @@ class MemoryManager(
     }
 
     /**
-     * Wipes all ephemeral conversation turns, session notes, and action logs from RAM and
-     * ensures legacy database tables stay empty. Only userDisplayName in DataStore persists.
+     * Clears ephemeral session chats, RAM-only notes, and runtime audit logs when the app closes.
+     * Opted-in encrypted Long-Term Memories remain safely stored locally in Room.
      */
     fun clearTemporaryContext() {
         _ephemeralMessages.value = emptyMap()
@@ -243,7 +406,7 @@ class MemoryManager(
         _ephemeralMemories.value = emptyList()
         _ephemeralAuditLogs.value = emptyList()
         _activeSessionId.value = "default"
-        ioScope.launch { purgeLegacyDiskStorage() }
+        ioScope.launch { purgeLegacySessionTables() }
     }
 
     suspend fun saveAutomationRule(
@@ -279,10 +442,15 @@ class MemoryManager(
 
     suspend fun getEnabledAutomationRules(): List<AutomationRuleEntity> = automationRuleDao.getEnabledRules()
 
+    private fun decryptRecordIfNeeded(record: MemoryRecordEntity): MemoryRecordEntity {
+        if (!record.encrypted && !record.content.startsWith("ENCv1:")) return record
+        return record.copy(content = MemoryCrypto.decrypt(record.content))
+    }
+
     companion object {
-        const val MAX_SESSION_MESSAGES = 30
-        const val MAX_RAM_SESSIONS = 5
-        const val MAX_SESSION_NOTES = 10
-        const val MAX_AUDIT_LOGS = 25
+        const val MAX_SESSION_MESSAGES = 36
+        const val MAX_RAM_SESSIONS = 6
+        const val MAX_SESSION_NOTES = 15
+        const val MAX_AUDIT_LOGS = 30
     }
 }

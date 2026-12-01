@@ -1,11 +1,14 @@
 package com.ultra.assistant.brain
 
 import android.content.Context
+import com.ultra.assistant.awareness.AwarenessEngine
 import com.ultra.assistant.control.ScreenController
 import com.ultra.assistant.data.AiOperatingMode
 import com.ultra.assistant.data.LocalSettingsRepository
 import com.ultra.assistant.data.NetworkMonitor
 import com.ultra.assistant.memory.MemoryManager
+import com.ultra.assistant.research.ResearchEngine
+import com.ultra.assistant.security.SecurityManager
 import com.ultra.assistant.tools.PermissionRequirement
 import com.ultra.assistant.tools.TaskExecutor
 import com.ultra.assistant.tools.ToolExecutionResult
@@ -21,10 +24,15 @@ class AgentManager(
     context: Context,
     val memoryManager: MemoryManager = MemoryManager(context),
     val settingsRepository: LocalSettingsRepository = LocalSettingsRepository(context),
-    val networkMonitor: NetworkMonitor = NetworkMonitor(context)
+    val networkMonitor: NetworkMonitor = NetworkMonitor(context),
+    val researchEngine: ResearchEngine = ResearchEngine(context, settingsRepository, networkMonitor),
+    val awarenessEngine: AwarenessEngine = AwarenessEngine(context, networkMonitor),
+    val securityManager: SecurityManager = SecurityManager(context, settingsRepository, memoryManager),
+    val feedbackLearningManager: FeedbackLearningManager = FeedbackLearningManager(context),
+    val agentOrchestrator: AgentOrchestrator = AgentOrchestrator()
 ) {
     private val appContext = context.applicationContext
-    val toolRegistry = ToolRegistry(appContext, memoryManager, settingsRepository)
+    val toolRegistry = ToolRegistry(appContext, memoryManager, settingsRepository, researchEngine)
     private val taskExecutor = TaskExecutor(toolRegistry, memoryManager, settingsRepository)
     private val screenController = ScreenController(appContext)
     val modelRouter = ModelRouter(settingsRepository, networkMonitor)
@@ -72,7 +80,8 @@ class AgentManager(
     }
 
     suspend fun handleUserCommand(rawInput: String): AgentExecutionReport {
-        val input = IntentEngine.normalizeSpeechTranscript(rawInput.trim())
+        val sanitizedRaw = securityManager.sanitizeUserInput(rawInput)
+        val input = IntentEngine.normalizeSpeechTranscript(sanitizedRaw)
         val traces = mutableListOf<AgentStepTrace>()
         _streamingReply.value = ""
         _liveStatus.value = "Analyzing intent..."
@@ -93,9 +102,11 @@ class AgentManager(
                     providerUsed = "Local Stop Control",
                     finalReply = stopReply,
                     steps = listOf(AgentStepTrace(1, "VERIFY", "User triggered stop command")),
-                    toolResults = emptyList()
+                    toolResults = emptyList(),
+                    activeAgentName = AgentRole.VOICE.displayName
                 )
                 _latestReport.value = report
+                agentOrchestrator.finishTurn("Stopped by user")
                 return report
             }
 
@@ -117,13 +128,15 @@ class AgentManager(
                     val res = taskExecutor.executeTool("search_web", mapOf("query" to "$lang songs", "platform" to "youtube_music"))
                     traces += AgentStepTrace(1, "TOOL", res.summary, res.success)
                     contextManager.recordExchange(input, res.summary, "en")
+                    feedbackLearningManager.recordOutcome("search_web", AgentRole.ANDROID_CONTROL, IntentCategory.MUSIC_SEARCH, res.success, res.summary)
                     val report = AgentExecutionReport(
                         userInput = input,
                         providerUsed = "Local Music Router",
                         finalReply = res.summary,
                         steps = traces,
                         toolResults = listOf(res),
-                        thoughtSummary = "Resolved music language follow-up slot to $lang."
+                        thoughtSummary = "Resolved music language follow-up slot to $lang.",
+                        activeAgentName = AgentRole.ANDROID_CONTROL.displayName
                     )
                     _latestReport.value = report
                     return report
@@ -131,7 +144,32 @@ class AgentManager(
             }
 
             val intent = intentEngine.classify(input)
-            traces += AgentStepTrace(1, "INTENT", "Classified as ${intent.category.name} (lang=${intent.detectedLanguage})")
+            val awareness = awarenessEngine.refresh()
+            val settingsSnapshot = settingsRepository.settingsFlow.first()
+            val primaryAgent = agentOrchestrator.selectPrimaryAgent(intent, input)
+            val emotionalTone = PersonalityEngine.detectEmotionalTone(input)
+            val personalityDirective = PersonalityEngine.buildPersonalityDirective(
+                assistantName = settingsSnapshot.assistantName,
+                personality = settingsSnapshot.personalityMode,
+                userInput = input,
+                languageSetting = settingsSnapshot.language
+            )
+            val matchedMemories = memoryManager.searchMemories(input, 6)
+            val pipelineSteps = ThinkingEngine.buildInitialPipeline(
+                intent = intent,
+                primaryAgent = primaryAgent,
+                memoryMatchCount = matchedMemories.size,
+                awareness = awareness,
+                isCompound = IntentEngine.isCompoundAction(input)
+            )
+            agentOrchestrator.startTurn(
+                task = input,
+                primaryAgent = primaryAgent,
+                detectedLanguage = intent.detectedLanguage,
+                tone = emotionalTone,
+                steps = pipelineSteps
+            )
+            traces += AgentStepTrace(1, "INTENT", "Classified as ${intent.category.name} -> ${primaryAgent.displayName} (lang=${intent.detectedLanguage}, tone=${emotionalTone.label})")
 
             if (intent.category == IntentCategory.MUSIC_SEARCH && !IntentEngine.isCompoundAction(input)) {
                 val lower = input.lowercase()
@@ -146,37 +184,39 @@ class AgentManager(
                     val prompt = "What kind of songs would you like: Bengali, Hindi, or English?"
                     traces += AgentStepTrace(2, "PLAN", "Waiting for music language follow-up")
                     contextManager.recordExchange(input, prompt, intent.detectedLanguage)
-                    val report = AgentExecutionReport(input, "Context Follow-Up", prompt, traces, emptyList())
+                    val report = AgentExecutionReport(input, "Context Follow-Up", prompt, traces, emptyList(), activeAgentName = primaryAgent.displayName)
                     _latestReport.value = report
                     return report
                 } else {
                     val res = taskExecutor.executeTool("search_web", mapOf("query" to explicitLang, "platform" to "youtube_music"))
                     traces += AgentStepTrace(2, "TOOL", res.summary, res.success)
                     contextManager.recordExchange(input, res.summary, intent.detectedLanguage)
-                    val report = AgentExecutionReport(input, "Local Music Router", res.summary, traces, listOf(res))
+                    feedbackLearningManager.recordOutcome("search_web", AgentRole.ANDROID_CONTROL, intent.category, res.success, res.summary)
+                    val report = AgentExecutionReport(input, "Local Music Router", res.summary, traces, listOf(res), activeAgentName = primaryAgent.displayName)
                     _latestReport.value = report
                     return report
                 }
             }
 
             val history = contextManager.getRecentHistoryPairs(12)
-            val memories = contextManager.buildMemorySummary()
-            val settingsSnapshot = settingsRepository.settingsFlow.first()
+            val memories = contextManager.buildMemorySummary(queryHint = input)
             val effectiveOffline = reasoningEngine.isEffectiveOffline()
 
-            // Stream analytical ChatGPT-style conversation directly when online and not an action command
+            // Stream analytical ChatGPT-style conversation directly when online and not an action/research/voice/memory command
             var streamedFailureError: String? = null
             if (intent.category == IntentCategory.CONVERSATION &&
                 !effectiveOffline &&
                 !looksLikeActionRequest(input)
             ) {
-                _liveStatus.value = "✦ Thinking..."
+                _liveStatus.value = "✦ Thinking (${primaryAgent.displayName})..."
                 when (val outcome = tryStreamConversation(
                     input = input,
                     history = history,
                     memories = memories,
                     userDisplayName = settingsSnapshot.userDisplayName,
-                    lang = intent.detectedLanguage
+                    langSetting = settingsSnapshot.language,
+                    personalityDirective = personalityDirective,
+                    awarenessSummary = awareness.toCompactPromptSummary()
                 )) {
                     is StreamOutcome.Success -> {
                         val streamed = outcome.result
@@ -190,13 +230,16 @@ class AgentManager(
                             thoughtSummary = streamed.thoughtSummary
                         )
                         contextManager.lastTopic = input.take(80)
+                        agentOrchestrator.updateThinkingSteps(ThinkingEngine.markVerified(pipelineSteps, true), "Optimal")
+                        feedbackLearningManager.recordOutcome("conversation", primaryAgent, intent.category, true, "Streamed reply")
                         val report = AgentExecutionReport(
                             userInput = input,
                             providerUsed = streamed.provider,
                             finalReply = streamed.reply,
                             steps = traces,
                             toolResults = emptyList(),
-                            thoughtSummary = streamed.thoughtSummary
+                            thoughtSummary = streamed.thoughtSummary,
+                            activeAgentName = primaryAgent.displayName
                         )
                         _latestReport.value = report
                         return report
@@ -219,7 +262,9 @@ class AgentManager(
                 memorySummary = memories,
                 toolCatalogJson = toolCatalogJson,
                 skipRemoteAi = streamedFailureError != null,
-                priorOnlineError = streamedFailureError
+                priorOnlineError = streamedFailureError,
+                personalityDirective = personalityDirective,
+                awarenessSummary = awareness.toCompactPromptSummary()
             )
             val accumulatedThoughts = mutableListOf<String>()
             if (initialDecision.thoughtSummary.isNotBlank()) {
@@ -246,9 +291,11 @@ class AgentManager(
                 _liveStatus.value = "⚡ ${call.toolId.replace('_', ' ')}..."
                 val res = taskExecutor.executeTool(call.toolId, call.args, userConfirmed = false)
                 results += res
+                feedbackLearningManager.recordOutcome(call.toolId, primaryAgent, intent.category, res.success, res.summary)
                 completedStepNotes += "${call.toolId}(${call.args.values.joinToString(", ")}) -> ${res.summary}"
                 traces += AgentStepTrace(traces.size + 1, "TOOL", "${call.toolId}: ${res.summary}", res.success)
                 if (res.requiresConfirmation) {
+                    agentOrchestrator.recordHandoff(primaryAgent, AgentRole.SECURITY, "Confirmation required for ${call.toolId}")
                     _pendingConfirmation.value = PendingToolConfirmation(
                         toolCall = call,
                         promptMessage = "Confirm ${call.toolId.replace('_', ' ')}: ${call.args.entries.joinToString { "${it.key}=${it.value}" }}",
@@ -368,8 +415,14 @@ class AgentManager(
                 thoughtSummary = combinedThought
             )
             contextManager.lastTopic = input.take(80)
-
-            // Do not store personal memories permanently; only userDisplayName is persisted via explicit introduction.
+            agentOrchestrator.updateThinkingSteps(
+                ThinkingEngine.markVerified(pipelineSteps, verification.allSucceeded && extraMissingPerm == null),
+                if (verification.allSucceeded) "Optimal" else "Needs Attention"
+            )
+            if (results.isEmpty()) {
+                feedbackLearningManager.recordOutcome("reasoning", primaryAgent, intent.category, verification.allSucceeded, finalReply.take(80))
+            }
+            val voiceChanged = results.any { it.toolId == "configure_assistant_voice" && it.success }
 
             val report = AgentExecutionReport(
                 userInput = input,
@@ -378,13 +431,16 @@ class AgentManager(
                 steps = traces,
                 toolResults = results,
                 missingPermission = missingPerm,
-                thoughtSummary = combinedThought
+                thoughtSummary = combinedThought,
+                activeAgentName = primaryAgent.displayName,
+                voiceConfigChanged = voiceChanged
             )
             _latestReport.value = report
             return report
         } finally {
             _voicePhase.value = "IDLE"
             _liveStatus.value = ""
+            agentOrchestrator.finishTurn()
         }
     }
 
@@ -404,19 +460,27 @@ class AgentManager(
         history: List<Pair<String, String>>,
         memories: String,
         userDisplayName: String,
-        lang: String
+        langSetting: String,
+        personalityDirective: String,
+        awarenessSummary: String
     ): StreamOutcome {
-        val langLabel = when (lang) {
-            "bn" -> "বাংলা"
-            "hi" -> "हिन्दी"
-            else -> "English"
+        val langLabel = if (langSetting.equals("Auto", ignoreCase = true) || langSetting.startsWith("Auto", ignoreCase = true)) {
+            "Auto (Full Mix: reply in the exact language or mixed Bn/Hi/En code-switching used by the user)"
+        } else {
+            langSetting
         }
         val contextualPrompt = buildString {
+            if (personalityDirective.isNotBlank()) {
+                append(personalityDirective).append("\n")
+            }
             if (userDisplayName.isNotBlank()) {
                 append("User's given name: $userDisplayName\n")
             }
+            if (awarenessSummary.isNotBlank()) {
+                append("Device Awareness: $awarenessSummary\n")
+            }
             if (memories != "None") {
-                append("Temporary session context:\n")
+                append("Relevant user & session memory:\n")
                 append(memories)
                 append("\n\n")
             }
@@ -473,6 +537,12 @@ class AgentManager(
 
     private fun looksLikeActionRequest(input: String): Boolean {
         val lower = input.lowercase().trim()
+        if (IntentEngine.isVoiceOrPersonalityConfig(lower) ||
+            IntentEngine.isDeepResearchRequest(lower) ||
+            IntentEngine.isMemoryForgetRequest(lower)
+        ) {
+            return true
+        }
         if (IntentEngine.isAnalyticalOrInformationalQuestion(lower)) {
             return false
         }

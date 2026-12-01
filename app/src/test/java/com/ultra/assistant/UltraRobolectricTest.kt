@@ -21,6 +21,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -30,6 +31,11 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class UltraRobolectricTest {
+
+    @Before
+    fun resetRuntimeBetweenTests() {
+        UltraRuntime.resetForTests()
+    }
 
     @Test
     fun `main activity launches cleanly without crashing`() {
@@ -46,13 +52,13 @@ class UltraRobolectricTest {
     }
 
     @Test
-    fun `tool registry validates all 21 tools and rejects bad params`() {
+    fun `tool registry validates all 24 tools and rejects bad params`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val settingsRepo = LocalSettingsRepository(context)
         val memoryMgr = MemoryManager(context, settingsRepo, CloudSyncRepository(context))
         val registry = ToolRegistry(context, memoryMgr, settingsRepo)
 
-        assertEquals(21, registry.allTools().size)
+        assertEquals(24, registry.allTools().size)
 
         val openApp = registry.getTool("open_app")!!
         assertNotNull(openApp.validateArgs(emptyMap()))
@@ -99,6 +105,19 @@ class UltraRobolectricTest {
         assertNull(emailTool.validateArgs(mapOf("action" to "read_email")))
         assertNull(emailTool.validateArgs(mapOf("action" to "delete_email")))
         assertNotNull(emailTool.validateArgs(mapOf("action" to "delete_all")))
+
+        val voiceConfigTool = registry.getTool("configure_assistant_voice")!!
+        assertNull(voiceConfigTool.validateArgs(mapOf("voiceGender" to "MALE")))
+        assertNotNull(voiceConfigTool.validateArgs(mapOf("voiceGender" to "ROBOT")))
+
+        val manageMemoryTool = registry.getTool("manage_memory")!!
+        assertNotNull(manageMemoryTool.validateArgs(emptyMap()))
+        assertNull(manageMemoryTool.validateArgs(mapOf("operation" to "search", "query" to "coffee")))
+        assertNotNull(manageMemoryTool.validateArgs(mapOf("operation" to "drop_db")))
+
+        val researchTool = registry.getTool("deep_research")!!
+        assertNotNull(researchTool.validateArgs(emptyMap()))
+        assertNull(researchTool.validateArgs(mapOf("query" to "Edge AI architecture")))
     }
 
     @Test
@@ -204,43 +223,67 @@ class UltraRobolectricTest {
     }
 
     @Test
-    fun `privacy enforces userDisplayName only while chat memory stays RAM-only and clears on close`() = runBlocking {
+    fun `dual tier memory persists encrypted long term facts while keeping chats RAM-only and cloud disabled`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val settingsRepo = UltraRuntime.settingsRepository(context)
         val db = com.ultra.assistant.memory.UltraDatabase.getInstance(context)
         val memoryMgr = UltraRuntime.memoryManager(context)
+        memoryMgr.clearAllMemories()
         memoryMgr.clearTemporaryContext()
 
-        // Cloud sync must remain disabled even if requested
+        // Cloud sync must remain disabled even if requested; long-term local memory opt-in enabled
         settingsRepo.updateSettings {
-            it.copy(cloudSyncEnabled = true, encryptCloudMemory = true, userDisplayName = "Nadia")
+            it.copy(
+                cloudSyncEnabled = true,
+                encryptCloudMemory = true,
+                longTermMemoryEnabled = true,
+                encryptLongTermMemory = true,
+                userDisplayName = "Nadia"
+            )
         }
         val persisted = settingsRepo.settingsFlow.firstOrNullCompat()
         assertEquals("Nadia", persisted?.userDisplayName)
         assertEquals(false, persisted?.cloudSyncEnabled)
         assertEquals(false, persisted?.encryptCloudMemory)
 
-        // Chats & session notes live in RAM only, never in Room disk tables
+        // Chats remain RAM-only; explicit user memories persist encrypted locally in Room
         memoryMgr.recordConversationTurn("user", "Hello ULTRA", "en")
-        memoryMgr.saveMemory("SESSION_NOTE", "Note", "Likes black coffee", source = "user")
+        val saved = memoryMgr.saveMemory("PREFERENCE", "Drink", "Likes black coffee", source = "user")
+        assertTrue(saved)
+        assertFalse(memoryMgr.saveMemory("SMS", "OTP", "Code 123456", source = "sms"))
         memoryMgr.recordAuditLog("open_app", "LOW", "OK", "Opened YouTube", true)
 
         assertTrue(memoryMgr.getRecentConversation(5).isNotEmpty())
-        assertTrue(memoryMgr.getPromptContextMemories(5).isNotEmpty())
         assertTrue(db.conversationDao().getLatest(10).isEmpty())
-        assertTrue(db.memoryDao().getActiveMemories(0L, 10).isEmpty())
+        val rawRows = db.memoryDao().getActiveMemories(System.currentTimeMillis(), 10)
+        assertEquals(1, rawRows.size)
+        assertTrue(rawRows.first().encrypted)
 
-        // Closing session wipes RAM conversation & notes while keeping userDisplayName
+        // Hybrid search returns decrypted plaintext
+        val searched = memoryMgr.searchMemories("black coffee", 5)
+        assertEquals(1, searched.size)
+        assertTrue(searched.first().content.contains("black coffee"))
+
+        // Closing session wipes RAM conversation while preserving encrypted long-term preference & displayName
         UltraRuntime.clearEphemeralSession(context)
         assertTrue(memoryMgr.getRecentConversation(5).isEmpty())
-        assertTrue(memoryMgr.getPromptContextMemories(5).isEmpty())
         assertEquals("Nadia", settingsRepo.userDisplayName())
+        assertEquals(1, memoryMgr.searchMemories("coffee", 5).size)
+
+        // When longTermMemoryEnabled is false, notes stay strictly in RAM
+        settingsRepo.updateSettings { it.copy(longTermMemoryEnabled = false) }
+        memoryMgr.clearAllMemories()
+        memoryMgr.saveMemory("SESSION_NOTE", "Temp", "Temporary note", source = "user", persistent = false)
+        assertTrue(db.memoryDao().getActiveMemories(System.currentTimeMillis(), 10).isEmpty())
+        assertEquals(1, memoryMgr.getPromptContextMemories(5).size)
+        UltraRuntime.clearEphemeralSession(context)
+        assertTrue(memoryMgr.getPromptContextMemories(5).isEmpty())
     }
 
     @Test
     fun `agent manager handles stop command and keeps session context across mode switches`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val settingsRepo = LocalSettingsRepository(context)
+        val settingsRepo = UltraRuntime.settingsRepository(context)
         settingsRepo.updateSettings { it.copy(operatingMode = com.ultra.assistant.data.AiOperatingMode.OFFLINE) }
         val agent = UltraRuntime.agentManager(context)
         agent.clearTemporaryContext()
@@ -350,6 +393,55 @@ class UltraRobolectricTest {
         val plainText = com.ultra.assistant.brain.ModelRouter.parseWorkerAgentResponse("Plain text reply")
         assertTrue(plainText.isSuccess)
         assertEquals("Plain text reply", plainText.getOrThrow().second.directReply)
+    }
+
+    @Test
+    fun `spoken voice and personality switches update voice config without altering appUiLanguage or Auto mix`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val settingsRepo = UltraRuntime.settingsRepository(context)
+        settingsRepo.updateSettings {
+            it.copy(
+                operatingMode = com.ultra.assistant.data.AiOperatingMode.OFFLINE,
+                appUiLanguage = "English",
+                language = "Auto",
+                voiceGender = com.ultra.assistant.data.VoiceGender.FEMALE
+            )
+        }
+        val agent = UltraRuntime.agentManager(context)
+        agent.clearTemporaryContext()
+
+        val maleReport = agent.handleUserCommand("ছেলে ভয়েস করো")
+        assertTrue(maleReport.voiceConfigChanged)
+        assertEquals(com.ultra.assistant.data.VoiceGender.MALE, settingsRepo.voiceGender())
+        assertEquals("English", settingsRepo.appUiLanguage())
+        assertEquals("Auto", settingsRepo.language())
+
+        val speedReport = agent.handleUserCommand("speak faster")
+        assertTrue(speedReport.voiceConfigChanged)
+        assertTrue(settingsRepo.voiceSpeed() > 1.0f)
+        assertEquals("English", settingsRepo.appUiLanguage())
+    }
+
+    @Test
+    fun `research offline refusal awareness security and feedback learning operate reliably`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val settingsRepo = UltraRuntime.settingsRepository(context)
+        settingsRepo.updateSettings { it.copy(operatingMode = com.ultra.assistant.data.AiOperatingMode.OFFLINE) }
+        val agent = UltraRuntime.agentManager(context)
+
+        val researchRes = agent.researchEngine.conductResearch("Solid state batteries", com.ultra.assistant.research.ResearchMode.DEEP)
+        assertTrue(researchRes.isFailure)
+        assertTrue(researchRes.exceptionOrNull()?.message?.contains("offline", ignoreCase = true) == true)
+
+        val snapshot = agent.awarenessEngine.refresh()
+        assertTrue(snapshot.toCompactPromptSummary().contains("Network="))
+
+        agent.securityManager.refreshAudit()
+        assertTrue(agent.securityManager.auditState.value.httpsEnforced)
+        assertTrue(agent.securityManager.auditState.value.cloudSyncDisabled)
+
+        agent.feedbackLearningManager.recordUserRating(true, "deep_research", "Great clarity")
+        assertTrue(agent.feedbackLearningManager.stats.value.totalSignals >= 1)
     }
 }
 

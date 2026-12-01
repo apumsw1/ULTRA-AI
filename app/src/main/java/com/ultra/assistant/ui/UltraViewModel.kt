@@ -5,8 +5,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.ultra.assistant.automation.RuleManager
 import com.ultra.assistant.automation.TaskScheduler
+import com.ultra.assistant.awareness.AwarenessSnapshot
 import com.ultra.assistant.brain.AgentExecutionReport
+import com.ultra.assistant.brain.AgentHealthStats
 import com.ultra.assistant.brain.AgentManager
+import com.ultra.assistant.brain.BrainTelemetryState
 import com.ultra.assistant.brain.PendingToolConfirmation
 import com.ultra.assistant.brain.UiState
 import com.ultra.assistant.control.AccessibleScreenSnapshot
@@ -24,6 +27,7 @@ import com.ultra.assistant.control.UltraAccessibilityService
 import com.ultra.assistant.data.AiOperatingMode
 import com.ultra.assistant.data.AiProviderMode
 import com.ultra.assistant.data.AiSpeedProfile
+import com.ultra.assistant.data.AssistantPersonality
 import com.ultra.assistant.data.ChatBackgroundStyle
 import com.ultra.assistant.data.LocalSettingsRepository
 import com.ultra.assistant.data.NetworkMonitor
@@ -40,6 +44,10 @@ import com.ultra.assistant.memory.MemoryManager
 import com.ultra.assistant.memory.MemoryRecordEntity
 import com.ultra.assistant.permissions.PermissionAuditSnapshot
 import com.ultra.assistant.permissions.PermissionManager
+import com.ultra.assistant.research.ResearchMode
+import com.ultra.assistant.research.ResearchReport
+import com.ultra.assistant.research.ResearchUiState
+import com.ultra.assistant.security.SecurityAuditState
 import com.ultra.assistant.tools.ToolExecutionResult
 import com.ultra.assistant.tools.UltraTool
 import kotlinx.coroutines.CancellationException
@@ -49,8 +57,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -82,6 +89,25 @@ class UltraViewModel(
     val memories: StateFlow<List<MemoryRecordEntity>> = memoryManager.memoriesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
+    private val _memorySearchQuery = MutableStateFlow("")
+    val memorySearchQuery: StateFlow<String> = _memorySearchQuery.asStateFlow()
+
+    val filteredMemories: StateFlow<List<MemoryRecordEntity>> = combine(
+        memories,
+        _memorySearchQuery
+    ) { all, query ->
+        val clean = query.trim().lowercase()
+        if (clean.isBlank()) {
+            all
+        } else {
+            all.filter {
+                it.title.lowercase().contains(clean) ||
+                    it.content.lowercase().contains(clean) ||
+                    it.category.lowercase().contains(clean)
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
     val sessions: StateFlow<List<ConversationSessionEntity>> = memoryManager.sessionsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
@@ -108,6 +134,15 @@ class UltraViewModel(
     val onlineDiagnostic: StateFlow<String> = agentManager.modelRouter.onlineDiagnosticFlow
     val notifications: StateFlow<List<CapturedNotification>> = NotificationRepository.notificationsFlow
     val screenSnapshot: StateFlow<AccessibleScreenSnapshot?> = UltraAccessibilityService.latestSnapshotFlow
+
+    // Intelligence Core Flows
+    val brainTelemetry: StateFlow<BrainTelemetryState> = agentManager.agentOrchestrator.telemetry
+    val researchState: StateFlow<ResearchUiState> = agentManager.researchEngine.uiState
+    val savedResearchReports: StateFlow<List<ResearchReport>> = agentManager.researchEngine.savedReportsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+    val awarenessSnapshot: StateFlow<AwarenessSnapshot> = agentManager.awarenessEngine.snapshot
+    val securityAudit: StateFlow<SecurityAuditState> = agentManager.securityManager.auditState
+    val feedbackStats: StateFlow<AgentHealthStats> = agentManager.feedbackLearningManager.stats
 
     private val _isAgentBusy = MutableStateFlow(false)
     val isAgentBusy: StateFlow<Boolean> = _isAgentBusy.asStateFlow()
@@ -140,6 +175,7 @@ class UltraViewModel(
                     agentManager.modelRouter.clearTransientDiagnostic()
                 }
                 wasOnline = nowOnline
+                agentManager.awarenessEngine.refresh()
             }
         }
     }
@@ -147,10 +183,13 @@ class UltraViewModel(
     fun refreshSystemState() {
         _permissionSnapshot.value = PermissionManager.snapshot(appContext)
         _pendingReminders.value = taskScheduler.pendingReminders()
+        agentManager.awarenessEngine.refresh()
         viewModelScope.launch {
             val apps = withContext(Dispatchers.IO) { appController.listInstalledApps() }
             _installedApps.value = apps
             memoryManager.purgeExpiredMemories()
+            agentManager.securityManager.refreshAudit()
+            agentManager.feedbackLearningManager.refreshStats()
         }
     }
 
@@ -492,7 +531,145 @@ class UltraViewModel(
                     requireCallConfirmation = callConfirm
                 )
             }
+            agentManager.securityManager.refreshAudit()
             _statusBanner.value = "Privacy & Memory settings saved."
+        }
+    }
+
+    fun updateAppUiLanguage(appUiLanguage: String) {
+        viewModelScope.launch {
+            settingsRepository.updateSettings { it.copy(appUiLanguage = appUiLanguage) }
+            _statusBanner.value = "App UI language updated to $appUiLanguage."
+        }
+    }
+
+    fun updatePersonalityConfig(personality: AssistantPersonality, assistantName: String) {
+        val cleanName = assistantName.trim().take(30).ifBlank { "ULTRA AI" }
+        viewModelScope.launch {
+            settingsRepository.updateSettings {
+                it.copy(personalityMode = personality, assistantName = cleanName)
+            }
+            _statusBanner.value = "$cleanName personality set to ${personality.label}."
+        }
+    }
+
+    fun updateLongTermMemoryConfig(
+        enabled: Boolean,
+        encrypt: Boolean,
+        ttlDays: Int,
+        autoCitations: Boolean
+    ) {
+        viewModelScope.launch {
+            settingsRepository.updateSettings {
+                it.copy(
+                    longTermMemoryEnabled = enabled,
+                    encryptLongTermMemory = encrypt,
+                    memoryTtlDays = ttlDays.coerceIn(1, 365),
+                    autoResearchCitations = autoCitations
+                )
+            }
+            agentManager.securityManager.refreshAudit()
+            _statusBanner.value = if (enabled) {
+                "Long-term local memory enabled (${if (encrypt) "AES encrypted" else "plain"}, ${ttlDays}d TTL)."
+            } else {
+                "Long-term memory paused (session RAM only)."
+            }
+        }
+    }
+
+    fun updateMemorySearchQuery(query: String) {
+        _memorySearchQuery.value = query
+    }
+
+    fun saveLongTermMemory(
+        category: String,
+        title: String,
+        content: String,
+        pinned: Boolean = false
+    ) {
+        if (title.isBlank() || content.isBlank()) return
+        viewModelScope.launch {
+            if (!agentManager.securityManager.validateMemoryCandidate("user", content)) {
+                _statusBanner.value = "Blocked by Privacy Guard: sensitive credentials or OTPs cannot be stored."
+                return@launch
+            }
+            val saved = memoryManager.saveMemory(
+                category = category.ifBlank { "KNOWLEDGE" },
+                title = title,
+                content = content,
+                source = "user",
+                pinned = pinned
+            )
+            _statusBanner.value = if (saved) {
+                if (settings.value.longTermMemoryEnabled) {
+                    "Saved to encrypted long-term memory."
+                } else {
+                    "Saved to temporary session memory."
+                }
+            } else {
+                "Blocked by Privacy Guard."
+            }
+        }
+    }
+
+    fun togglePinMemory(id: String) {
+        viewModelScope.launch { memoryManager.togglePinMemory(id) }
+    }
+
+    fun forgetMemoriesByQuery(query: String) {
+        if (query.isBlank()) return
+        viewModelScope.launch {
+            val count = memoryManager.forgetMatching(query)
+            _statusBanner.value = if (count > 0) {
+                "Forgot $count memory item(s) matching '$query'."
+            } else {
+                "No memory items matched '$query'."
+            }
+        }
+    }
+
+    fun clearAllPersistedAndSessionMemories() {
+        viewModelScope.launch {
+            memoryManager.clearAllMemories()
+            agentManager.contextManager.clearTemporaryContext()
+            _statusBanner.value = "All session & long-term memories wiped."
+        }
+    }
+
+    fun runResearch(query: String, mode: ResearchMode) {
+        val clean = query.trim()
+        if (clean.isBlank()) return
+        viewModelScope.launch {
+            val res = agentManager.researchEngine.conductResearch(
+                query = clean,
+                mode = mode,
+                languageHint = settings.value.language
+            )
+            res.onFailure {
+                _statusBanner.value = it.message ?: "Research failed."
+            }
+        }
+    }
+
+    fun deleteResearchReport(id: String) {
+        viewModelScope.launch { agentManager.researchEngine.deleteReport(id) }
+    }
+
+    fun submitFeedbackRating(positive: Boolean, topic: String) {
+        viewModelScope.launch {
+            agentManager.feedbackLearningManager.recordUserRating(
+                positive = positive,
+                topicOrTool = topic.ifBlank { "conversation" },
+                note = if (positive) "User marked helpful" else "User marked needs improvement"
+            )
+            _statusBanner.value = if (positive) "Feedback noted — thank you!" else "Noted — ULTRA AI will adapt."
+        }
+    }
+
+    fun runRetentionPurge() {
+        viewModelScope.launch {
+            val purged = agentManager.securityManager.enforceRetentionPolicies()
+            _statusBanner.value = "Security retention check complete ($purged expired record(s) cleaned)."
         }
     }
 

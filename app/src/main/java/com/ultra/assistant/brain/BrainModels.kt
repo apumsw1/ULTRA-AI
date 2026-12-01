@@ -25,6 +25,9 @@ enum class IntentCategory {
     DEVICE_CONTROL,
     EMAIL_ACTION,
     MEMORY_SAVE,
+    MEMORY_FORGET,
+    RESEARCH,
+    VOICE_CONFIG,
     CONVERSATION
 }
 
@@ -64,7 +67,9 @@ data class AgentExecutionReport(
     val toolResults: List<ToolExecutionResult>,
     val missingPermission: PermissionRequirement? = null,
     val timestampMillis: Long = System.currentTimeMillis(),
-    val thoughtSummary: String = ""
+    val thoughtSummary: String = "",
+    val activeAgentName: String = "Communication Agent",
+    val voiceConfigChanged: Boolean = false
 )
 
 data class PendingToolConfirmation(

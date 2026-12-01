@@ -71,19 +71,28 @@ class OfflineAssistantEngine(
             return "Offline • Profile" to ReasoningDecision("Checked saved user display name", reply, emptyList())
         }
 
-        // 1. Save temporary session note (RAM-only, cleared when app closes)
+        // 1. Save memory (opt-in encrypted local Room if enabled, or RAM-only session note)
         if (intent.category == IntentCategory.MEMORY_SAVE) {
             val fact = trimmed
-                .replace(Regex("^(please\\s+)?(remember that|remember|মনে রাখো|মনে রাখ|याद रखो|याद रखना)\\s*", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("^(please\\s+)?(remember that|remember my|remember|save to memory|save in memory|মনে রাখো|মনে রেখো|মনে রাখ|সেভ রাখো|याद रखो|याद रखना)\\s*", RegexOption.IGNORE_CASE), "")
                 .trim()
             if (fact.isNotBlank()) {
-                val saved = memoryManager.saveMemory("SESSION_NOTE", "Session Note", fact, source = "user")
+                val longTerm = settingsRepository.longTermMemoryEnabled()
+                val saved = memoryManager.saveMemory("KNOWLEDGE", fact.take(36), fact, source = "user")
                 val reply = if (saved) {
-                    localized(intent.detectedLanguage,
-                        en = "Got it for this session: \"$fact\". It will clear automatically when you close the app.",
-                        bn = "ঠিক আছে, শুধু এই সেশনের জন্য মনে রাখলাম: \"$fact\"। অ্যাপ বন্ধ করলে এটি মুছে যাবে।",
-                        hi = "ठीक है, इस सेशन के लिए याद रखा है: \"$fact\"। ऐप बंद होने पर यह हट जाएगा।"
-                    )
+                    if (longTerm) {
+                        localized(intent.detectedLanguage,
+                            en = "Remembered in encrypted local memory: \"$fact\".",
+                            bn = "ঠিক আছে, এটি আপনার এনক্রিপ্টেড লোকাল মেমোরিতে সেভ রাখলাম: \"$fact\"।",
+                            hi = "ठीक है, मैंने इसे एन्क्रिप्टेड लोकल मेमोरी में सहेज लिया है: \"$fact\"।"
+                        )
+                    } else {
+                        localized(intent.detectedLanguage,
+                            en = "Got it for this session: \"$fact\". It will clear automatically when you close the app.",
+                            bn = "ঠিক আছে, শুধু এই সেশনের জন্য মনে রাখলাম: \"$fact\"। অ্যাপ বন্ধ করলে এটি মুছে যাবে।",
+                            hi = "ठीक है, इस सेशन के लिए याद रखा है: \"$fact\"। ऐप बंद होने पर यह हट जाएगा।"
+                        )
+                    }
                 } else {
                     localized(intent.detectedLanguage,
                         en = "For your privacy, sensitive passwords, OTPs, or tokens are never saved.",
@@ -91,32 +100,64 @@ class OfflineAssistantEngine(
                         hi = "सुरक्षा के लिए पासवर्ड या ओटीपी कभी सहेजे नहीं जाते हैं।"
                     )
                 }
-                return "Offline • Session Context" to ReasoningDecision("Stored temporary session note", reply, emptyList())
+                return "Offline • Memory" to ReasoningDecision("Saved user memory", reply, emptyList())
             }
         }
 
-        // 2. Recall temporary session notes
+        // 1b. Forget matching memory
+        if (intent.category == IntentCategory.MEMORY_FORGET) {
+            val query = trimmed
+                .replace(Regex("^(please\\s+)?(forget that|forget about|delete memory|remove memory|clear memory about|ভুলে যাও|মেমোরি মুছো|भूल जाओ)\\s*", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val removed = memoryManager.forgetMatching(query)
+            val reply = if (removed > 0) {
+                localized(intent.detectedLanguage,
+                    en = "Forgot $removed matching memory item(s).",
+                    bn = "মিলে যাওয়া $removed টি মেমোরি মুছে ফেলেছি।",
+                    hi = "$removed मिलती-जुलती यादें हटा दी गई हैं।"
+                )
+            } else {
+                localized(intent.detectedLanguage,
+                    en = "I didn't find any stored memory matching \"$query\".",
+                    bn = "\"$query\" সম্পর্কিত কোনো সংরক্ষিত মেমোরি পাওয়া যায়নি।",
+                    hi = "\"$query\" से संबंधित कोई मेमोरी नहीं मिली।"
+                )
+            }
+            return "Offline • Memory" to ReasoningDecision("Processed memory deletion request", reply, emptyList())
+        }
+
+        // 1c. Honest offline disclosure for deep research
+        if (intent.category == IntentCategory.RESEARCH) {
+            val reply = localized(intent.detectedLanguage,
+                en = "Deep research needs an active internet connection to verify live web sources and citations. Connect to the internet or switch to Auto/Online mode to run research.",
+                bn = "ডিপ রিসার্চের জন্য ইন্টারনেট সংযোগ প্রয়োজন, কারণ অফলাইনে লাইভ ওয়েব সোর্স যাচাই করা সম্ভব নয়। অনুগ্রহ করে ইন্টারনেট চালু করুন।",
+                hi = "गहन रिसर्च के लिए इंटरनेट कनेक्शन आवश्यक है ताकि लाइव स्रोतों की जांच की जा सके।"
+            )
+            return "Offline • Research Gate" to ReasoningDecision("Offline mode cannot fetch live research sources", reply, emptyList())
+        }
+
+        // 2. Recall memories (hybrid search or latest)
         if (lower.contains("what do you remember") || lower.contains("my memories") ||
-            lower.contains("কী মনে আছে") || lower.contains("क्या याद है")
+            lower.contains("কী মনে আছে") || lower.contains("কি মনে আছে") || lower.contains("क्या याद है")
         ) {
-            val memories = memoryManager.getPromptContextMemories(5)
+            val memories = memoryManager.getPromptContextMemories(6)
             val savedName = settingsRepository.userDisplayName()
             val reply = if (memories.isEmpty()) {
                 val nameNote = if (savedName.isNotBlank()) " I know your name is $savedName." else ""
                 localized(intent.detectedLanguage,
-                    en = "No temporary session notes yet.$nameNote Chats and notes stay in RAM only and clear when you close the app.",
-                    bn = "এই সেশনে কোনো অস্থায়ী নোট নেই। চ্যাট ও নোট স্থায়ীভাবে সেভ হয় না—অ্যাপ বন্ধ করলেই মুছে যায়।",
-                    hi = "इस सेशन में अभी कोई अस्थायी नोट नहीं है। ऐप बंद करने पर चैट और संदर्भ स्वतः साफ हो जाते हैं।"
+                    en = "No saved memories yet.$nameNote You can ask me to remember preferences or project notes anytime.",
+                    bn = "এখনো কোনো সংরক্ষিত মেমোরি নেই।$nameNote চাইলে যেকোনো পছন্দ বা নোট মনে রাখতে বলতে পারেন।",
+                    hi = "अभी कोई सहेजी गई मेमोरी नहीं है।$nameNote आप कभी भी अपनी पसंद या नोट्स याद रखने को कह सकते हैं।"
                 )
             } else {
-                val list = memories.joinToString(". ") { it.content }
+                val list = memories.joinToString(". ") { "${it.title}: ${it.content}" }
                 localized(intent.detectedLanguage,
-                    en = "For this session I noted: $list.",
-                    bn = "এই সেশনের জন্য যা মনে রেখেছি: $list।",
-                    hi = "इस सेशन के लिए मेरे पास यह जानकारी है: $list।"
+                    en = "Here is what I remember: $list.",
+                    bn = "আমার যা মনে আছে: $list।",
+                    hi = "मुझे यह याद है: $list।"
                 )
             }
-            return "Offline • Session Context" to ReasoningDecision("Recalled temporary session notes", reply, emptyList())
+            return "Offline • Memory Recall" to ReasoningDecision("Recalled relevant memories", reply, emptyList())
         }
 
         // 3. Time, Date, Battery, Storage / RAM

@@ -34,7 +34,9 @@ class ReasoningEngine(
         memorySummary: String,
         toolCatalogJson: String,
         skipRemoteAi: Boolean = false,
-        priorOnlineError: String? = null
+        priorOnlineError: String? = null,
+        personalityDirective: String = "",
+        awarenessSummary: String = ""
     ): Pair<String, ReasoningDecision> {
         val settings = settingsRepository.settingsFlow.first()
         val isCompound = IntentEngine.isCompoundAction(userInput)
@@ -65,14 +67,27 @@ class ReasoningEngine(
             "Accessibility Service disabled"
         }
 
-        val aiResult = aiEngine.reasonAndPlan(
-            userMessage = userInput,
-            history = history,
-            memoryContext = memorySummary,
-            toolCatalogJson = toolCatalogJson,
-            screenContext = screenContext,
-            languageLabel = settings.language
-        )
+        val aiResult = if (aiEngine is ModelRouter) {
+            aiEngine.reasonAndPlanWithContext(
+                userMessage = userInput,
+                history = history,
+                memoryContext = memorySummary,
+                toolCatalogJson = toolCatalogJson,
+                screenContext = screenContext,
+                languageLabel = settings.language,
+                personalityDirective = personalityDirective,
+                awarenessContext = awarenessSummary
+            )
+        } else {
+            aiEngine.reasonAndPlan(
+                userMessage = userInput,
+                history = history,
+                memoryContext = memorySummary,
+                toolCatalogJson = toolCatalogJson,
+                screenContext = screenContext,
+                languageLabel = settings.language
+            )
+        }
 
         return aiResult.getOrElse { err ->
             val errDetail = err.localizedMessage ?: "connection error"
@@ -242,6 +257,10 @@ class ReasoningEngine(
         val trimmed = input.trim()
         val lower = trimmed.lowercase()
         return when (intent.category) {
+            IntentCategory.VOICE_CONFIG -> buildVoiceConfigFastPath(trimmed, lower, intent.detectedLanguage)
+            IntentCategory.RESEARCH -> buildResearchFastPath(trimmed, lower, intent.detectedLanguage)
+            IntentCategory.MEMORY_SAVE -> buildMemorySaveFastPath(trimmed, intent.detectedLanguage)
+            IntentCategory.MEMORY_FORGET -> buildMemoryForgetFastPath(trimmed, intent.detectedLanguage)
             IntentCategory.DEVICE_CONTROL -> {
                 when {
                     lower.contains("flashlight") || lower.contains("torch") || lower.contains("ফ্ল্যাশলাইট") || lower.contains("টর্চ") || lower.contains("फ्लैशलाइट") -> {
@@ -541,6 +560,141 @@ class ReasoningEngine(
             }
             else -> null
         }
+    }
+
+    private fun buildVoiceConfigFastPath(
+        trimmed: String,
+        lower: String,
+        lang: String
+    ): ReasoningDecision? {
+        val args = mutableMapOf<String, String>()
+        when {
+            listOf("male", "boy", "man", "ছেলে", "ছেলের", "পুরুষ", "लड़के", "मेल").any { lower.contains(it) } -> {
+                args["voiceGender"] = "male"
+            }
+            listOf("female", "girl", "woman", "মেয়ে", "মেয়ের", "নারী", "लड़की", "फीमेल").any { lower.contains(it) } -> {
+                args["voiceGender"] = "female"
+            }
+        }
+        when {
+            listOf("faster", "quick speed", "দ্রুত", "तेज").any { lower.contains(it) } -> args["voiceSpeed"] = "1.18"
+            listOf("slower", "slow down", "ধীরে", "আস্তে", "धीरे").any { lower.contains(it) } -> args["voiceSpeed"] = "0.88"
+            listOf("normal speed", "স্বাভাবিক গতি").any { lower.contains(it) } -> args["voiceSpeed"] = "1.0"
+        }
+        when {
+            lower.contains("jarvis") -> args["personalityMode"] = "jarvis"
+            lower.contains("professional") -> args["personalityMode"] = "professional"
+            lower.contains("friendly") -> args["personalityMode"] = "friendly"
+            lower.contains("technical") -> args["personalityMode"] = "technical"
+            lower.contains("research mode") -> args["personalityMode"] = "research"
+            lower.contains("simple mode") -> args["personalityMode"] = "simple"
+        }
+        Regex("(?:call yourself|rename yourself)\\s+([\\p{L}\\p{M}0-9\\s_-]{2,25})", RegexOption.IGNORE_CASE)
+            .find(trimmed)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }?.let {
+                args["assistantName"] = it
+            }
+
+        if (args.isEmpty()) return null
+        val genderWord = args["voiceGender"]
+        val reply = when (lang) {
+            "bn" -> when (genderWord) {
+                "male" -> "ঠিক আছে, এখন থেকে আমি ছেলে ভয়েসে কথা বলবো।"
+                "female" -> "ঠিক আছে, এখন থেকে আমি মেয়ে ভয়েসে কথা বলবো।"
+                else -> "ভয়েস এবং অ্যাসিস্ট্যান্ট সেটিংস আপডেট করা হয়েছে।"
+            }
+            "hi" -> when (genderWord) {
+                "male" -> "ठीक है, अब से मैं पुरुष आवाज़ में बात करूँगा।"
+                "female" -> "ठीक है, अब से मैं महिला आवाज़ में बात करूँगी।"
+                else -> "आवाज़ और असिस्टेंट सेटिंग्स अपडेट हो गई हैं।"
+            }
+            else -> when (genderWord) {
+                "male" -> "Done — I've switched to the male voice."
+                "female" -> "Done — I've switched to the female voice."
+                else -> "Updated my voice and personality settings as requested."
+            }
+        }
+        return ReasoningDecision(
+            thoughtSummary = "Voice/Personality configuration command detected -> configure_assistant_voice",
+            directReply = reply,
+            plannedTools = listOf(PlannedToolCall("configure_assistant_voice", args, "Apply spoken voice/personality update"))
+        )
+    }
+
+    private fun buildResearchFastPath(trimmed: String, lower: String, lang: String): ReasoningDecision? {
+        val query = stripPrefixes(
+            trimmed,
+            listOf(
+                "do deep research on ", "deep research on ", "deep research about ", "deep research ",
+                "technical research on ", "comparative research on ", "repository analysis on ",
+                "research on ", "research about ", "analyze github repo ",
+                "গভীর গবেষণা করো ", "ডিপ রিসার্চ করো ", "রিসার্চ করো ", "গবেষণা করো ",
+                "गहन रिसर्च करो ", "रिसर्च करो "
+            )
+        )
+        if (query.isBlank()) return null
+        val mode = when {
+            lower.contains("technical") -> "technical"
+            lower.contains("comparative") || lower.contains(" vs ") -> "comparative"
+            lower.contains("repo") || lower.contains("github") -> "repository"
+            lower.contains("quick") -> "quick"
+            else -> "deep"
+        }
+        val reply = when (lang) {
+            "bn" -> "\"$query\" বিষয়ে রিসার্চ সম্পন্ন হয়েছে।"
+            "hi" -> "\"$query\" पर रिसर्च पूरी हो गई है।"
+            else -> "Research completed for \"$query\"."
+        }
+        return ReasoningDecision(
+            thoughtSummary = "Deep Research requested ($mode) for '$query'",
+            directReply = reply,
+            plannedTools = listOf(PlannedToolCall("deep_research", mapOf("query" to query, "mode" to mode), "Execute multi-source research"))
+        )
+    }
+
+    private fun buildMemorySaveFastPath(trimmed: String, lang: String): ReasoningDecision? {
+        val content = trimmed
+            .replace(Regex("^(please\\s+)?(remember that|remember my|remember|save to memory|save in memory|মনে রাখো|মনে রেখো|মনে রাখ|সেভ রাখো|याद रखो|याद रखना)\\s*", RegexOption.IGNORE_CASE), "")
+            .trim()
+        if (content.isBlank()) return null
+        val reply = when (lang) {
+            "bn" -> "ঠিক আছে, মনে রাখলাম: $content"
+            "hi" -> "ठीक है, याद रखा: $content"
+            else -> "Got it, I'll remember: $content"
+        }
+        return ReasoningDecision(
+            thoughtSummary = "Explicit memory save requested -> manage_memory",
+            directReply = reply,
+            plannedTools = listOf(
+                PlannedToolCall(
+                    "manage_memory",
+                    mapOf("operation" to "save", "category" to "PREFERENCE", "title" to content.take(40), "content" to content),
+                    "Persist permitted user memory"
+                )
+            )
+        )
+    }
+
+    private fun buildMemoryForgetFastPath(trimmed: String, lang: String): ReasoningDecision? {
+        val query = trimmed
+            .replace(Regex("^(please\\s+)?(forget that|forget about|delete memory|remove memory|clear memory about|ভুলে যাও|মেমোরি মুছো|भूल जाओ|याददाश्त मिटाओ)\\s*", RegexOption.IGNORE_CASE), "")
+            .trim()
+        if (query.isBlank()) return null
+        val reply = when (lang) {
+            "bn" -> "অনুরোধ অনুযায়ী মেমোরি মুছে ফেলা হচ্ছে।"
+            "hi" -> "अनुरोध के अनुसार मेमोरी हटाई जा रही है।"
+            else -> "Checking and removing matching memory items."
+        }
+        return ReasoningDecision(
+            thoughtSummary = "Explicit memory forget requested -> manage_memory",
+            directReply = reply,
+            plannedTools = listOf(
+                PlannedToolCall(
+                    "manage_memory",
+                    mapOf("operation" to "forget", "query" to query),
+                    "Delete matching memory items"
+                )
+            )
+        )
     }
 
     private fun stripPrefixes(input: String, prefixes: List<String>): String {

@@ -282,4 +282,92 @@ class UltraCoreUnitTest {
         assertEquals(IntentCategory.SCREEN_INSPECT, intentEngine.classify("What's on screen right now").category)
         assertEquals(IntentCategory.DEVICE_CONTROL, intentEngine.classify("Open Bluetooth settings").category)
     }
+
+    @Test
+    fun `intent engine classifies mixed-language voice config research and memory commands`() {
+        assertEquals(IntentCategory.VOICE_CONFIG, intentEngine.classify("মেয়ে ভয়েস করো").category)
+        assertEquals(IntentCategory.VOICE_CONFIG, intentEngine.classify("change voice to male").category)
+        assertEquals(IntentCategory.VOICE_CONFIG, intentEngine.classify("speak faster").category)
+        assertEquals(IntentCategory.VOICE_CONFIG, intentEngine.classify("jarvis mode").category)
+
+        assertEquals(IntentCategory.RESEARCH, intentEngine.classify("deep research quantum battery tech").category)
+        assertEquals(IntentCategory.MEMORY_SAVE, intentEngine.classify("Remember I prefer concise code reviews").category)
+        assertEquals(IntentCategory.MEMORY_FORGET, intentEngine.classify("Forget my old coffee preference").category)
+
+        assertEquals("bn", IntentEngine.detectLanguage("kemon acho bhai?"))
+        assertEquals("hi", IntentEngine.detectLanguage("kaise ho yaar aaj?"))
+    }
+
+    @Test
+    fun `personality engine builds ChatGPT mix directive and detects emotional tone`() {
+        val toneFrustrated = com.ultra.assistant.brain.PersonalityEngine.detectEmotionalTone("This bug is stuck and broken!")
+        assertEquals(com.ultra.assistant.brain.EmotionalTone.FRUSTRATED, toneFrustrated)
+
+        val directive = com.ultra.assistant.brain.PersonalityEngine.buildPersonalityDirective(
+            assistantName = "Nova",
+            personality = com.ultra.assistant.data.AssistantPersonality.JARVIS,
+            userInput = "আজকে Kotlin coroutine শিখব",
+            languageSetting = "Auto"
+        )
+        assertTrue(directive.contains("Nova"))
+        assertTrue(directive.contains("JARVIS"))
+        assertTrue(directive.contains("mix"))
+    }
+
+    @Test
+    fun `memory semantic index ranks relevant memories and cleans FTS queries`() {
+        val vecA = com.ultra.assistant.memory.MemorySemanticIndex.embed("Kotlin Compose navigation setup")
+        val vecB = com.ultra.assistant.memory.MemorySemanticIndex.embed("Kotlin Compose navigation routes")
+        val vecC = com.ultra.assistant.memory.MemorySemanticIndex.embed("Banana pancake breakfast recipe")
+
+        val simAB = com.ultra.assistant.memory.MemorySemanticIndex.cosineSimilarity(vecA, vecB)
+        val simAC = com.ultra.assistant.memory.MemorySemanticIndex.cosineSimilarity(vecA, vecC)
+        assertTrue(simAB > simAC)
+
+        val fts = com.ultra.assistant.memory.MemorySemanticIndex.buildSafeFtsQuery("kotlin-compose; DROP TABLE memories!")
+        assertTrue(fts.contains("kotlin"))
+        assertFalse(fts.contains(";"))
+    }
+
+    @Test
+    fun `agent orchestrator routes all 10 roles and thinking engine builds 5-stage pipeline`() {
+        val orchestrator = com.ultra.assistant.brain.AgentOrchestrator()
+        assertEquals(
+            com.ultra.assistant.brain.AgentRole.RESEARCH,
+            orchestrator.selectPrimaryAgent(intentEngine.classify("deep research AI chips"), "deep research AI chips")
+        )
+        assertEquals(
+            com.ultra.assistant.brain.AgentRole.VOICE,
+            orchestrator.selectPrimaryAgent(intentEngine.classify("ছেলে ভয়েস দাও"), "ছেলে ভয়েস দাও")
+        )
+        assertEquals(
+            com.ultra.assistant.brain.AgentRole.CODING,
+            orchestrator.selectPrimaryAgent(intentEngine.classify("Help debug my Kotlin SQL query"), "Help debug my Kotlin SQL query")
+        )
+        assertEquals(10, com.ultra.assistant.brain.AgentRole.entries.size)
+
+        val pipeline = com.ultra.assistant.brain.ThinkingEngine.buildInitialPipeline(
+            intent = intentEngine.classify("deep research solar batteries"),
+            primaryAgent = com.ultra.assistant.brain.AgentRole.RESEARCH,
+            memoryMatchCount = 2,
+            awareness = com.ultra.assistant.awareness.AwarenessSnapshot(isOnline = true),
+            isCompound = false
+        )
+        assertEquals(5, pipeline.size)
+        val verified = com.ultra.assistant.brain.ThinkingEngine.markVerified(pipeline, true)
+        assertEquals("DONE", verified.last().status)
+    }
+
+    @Test
+    fun `app strings default to English and support independent UI localization`() {
+        val en = com.ultra.assistant.ui.AppStrings.forLanguage("English")
+        assertEquals("Settings", en.tabSettings)
+        assertEquals("Brain", en.tabBrain)
+
+        val bn = com.ultra.assistant.ui.AppStrings.forLanguage("বাংলা")
+        assertEquals("সেটিংস", bn.tabSettings)
+
+        val hi = com.ultra.assistant.ui.AppStrings.forLanguage("हिन्दी")
+        assertEquals("सेटिंग्स", hi.tabSettings)
+    }
 }

@@ -5,7 +5,7 @@
  */
 
 const WORKER_BASE_URL = "https://ultra-ai-voice.ultraloader.workers.dev/";
-const WORKER_VERSION = "2.5.0";
+const WORKER_VERSION = "3.0.0";
 const UPSTREAM_TIMEOUT_MS = 25000;
 const ALLOWED_GEMINI_MODELS = new Set([
   "gemini-3.8-flash",
@@ -44,7 +44,7 @@ function normalizePathname(rawPath) {
 }
 
 /**
- * Canonical 21-tool schema registry mirrored with Android ToolRegistry.kt.
+ * Canonical 24-tool schema registry mirrored with Android ToolRegistry.kt.
  */
 const TOOL_SCHEMAS = {
   open_app: {
@@ -181,6 +181,31 @@ const TOOL_SCHEMAS = {
     optional: ["operation", "name", "description", "actionTool"],
     enumValues: { operation: ["add", "list"] },
     description: "Create or list user-approved automation workflows."
+  },
+  configure_assistant_voice: {
+    riskLevel: "LOW",
+    required: [],
+    anyOf: ["voiceGender", "voiceSpeed", "voicePitch", "personalityMode", "assistantName"],
+    optional: ["voiceGender", "voiceSpeed", "voicePitch", "personalityMode", "assistantName"],
+    enumValues: {
+      voiceGender: ["female", "male"],
+      personalityMode: ["jarvis", "professional", "friendly", "technical", "research", "simple"]
+    },
+    description: "Change assistant TTS voice gender (female/male), speed, pitch, personality mode, or assistant name."
+  },
+  manage_memory: {
+    riskLevel: "LOW",
+    required: ["operation"],
+    optional: ["category", "title", "content", "query"],
+    enumValues: { operation: ["save", "search", "forget", "list"] },
+    description: "Save, search, list, or forget user-permitted non-sensitive memories."
+  },
+  deep_research: {
+    riskLevel: "LOW",
+    required: ["query"],
+    optional: ["mode"],
+    enumValues: { mode: ["quick", "deep", "technical", "comparative", "repository", "continuous"] },
+    description: "Conduct multi-source online research with real verified citations and structured findings."
   }
 };
 
@@ -355,27 +380,40 @@ function authorizeRequest(request, env, url) {
   return { authorized: true, mode: "bearer" };
 }
 
-function buildSystemPrompt(language, toolsJson, screenContext) {
+function buildSystemPrompt(language, toolsJson, screenContext, extraContext = {}) {
   const screenNote = screenContext ? `\nLive Android Screen UI:\n${String(screenContext).slice(0, 1800)}` : "";
-  const toolsNote = toolsJson && toolsJson !== "[]" ? `\nAvailable Android Tools:\n${String(toolsJson).slice(0, 3500)}` : "";
+  const toolsNote = toolsJson && toolsJson !== "[]" ? `\nAvailable Android Tools:\n${String(toolsJson).slice(0, 4200)}` : "";
+  const personalityNote = extraContext.personality
+    ? `\nPersonality & Tone Directive:\n${String(extraContext.personality).slice(0, 600)}`
+    : "";
+  const memoryNote = extraContext.memoryContext
+    ? `\nRelevant User Memory:\n${String(extraContext.memoryContext).slice(0, 1200)}`
+    : "";
+  const awarenessNote = extraContext.awarenessContext
+    ? `\nLive Device & Context Awareness:\n${String(extraContext.awarenessContext).slice(0, 500)}`
+    : "";
   return (
     "You are ULTRA AI — a hybrid JARVIS Android Device Agent + ChatGPT conversational companion. " +
-    `Preferred language: ${language || "English"}. Fluently understand Bengali (বাংলা), Hindi (हिन्दी), Banglish, Hinglish, and English. ` +
+    `Configured Voice/Chat Mode: ${language || "Auto"}. Fluently understand Bengali (বাংলা), Hindi (हिन्दी), Banglish, Hinglish, and English code-switching. ` +
+    "CRITICAL MIXED-LANGUAGE RULE: Unless the user explicitly asks to translate into another language, reply in the EXACT language or mixed code-switching style the user used in their latest message (just like ChatGPT). " +
     "Think analytically step-by-step before replying. In 'thoughtSummary', briefly explain your reasoning, intent analysis, and context links. " +
-    "Respond naturally and warmly like a human conversation, without unnecessary Markdown symbols. " +
-    "Never claim you completed a device action unless you include a valid toolCall from the registered tools. " +
+    "Respond naturally and warmly like a human conversation, without unnecessary Markdown symbols so voice playback sounds natural. " +
+    "Never claim you completed a device action, voice change, memory update, or research report unless you include a valid toolCall from the registered tools. " +
     "Set 'nextActionNeeded': true ONLY when the app must first open or transition so ULTRA can inspect the live screen next. " +
     "Return valid JSON only with shape: " +
     '{"thoughtSummary":"...","reply":"...","nextActionNeeded":false,"toolCalls":[{"toolId":"...","rationale":"...","argsJson":"{...}"}]}' +
+    personalityNote +
+    memoryNote +
+    awarenessNote +
     screenNote +
     toolsNote
   );
 }
 
-async function callWorkersAI(env, message, history, language, toolsJson, screenContext) {
+async function callWorkersAI(env, message, history, language, toolsJson, screenContext, extraContext = {}) {
   const model = env.CF_AI_MODEL || "@cf/meta/llama-3.1-8b-instruct";
   const messages = [
-    { role: "system", content: buildSystemPrompt(language, toolsJson, screenContext) },
+    { role: "system", content: buildSystemPrompt(language, toolsJson, screenContext, extraContext) },
     ...history.map((h) => ({
       role: h.role === "model" ? "assistant" : h.role,
       content: h.content
@@ -384,14 +422,14 @@ async function callWorkersAI(env, message, history, language, toolsJson, screenC
   ];
   const res = await env.AI.run(model, {
     messages,
-    max_tokens: 700,
+    max_tokens: 750,
     temperature: 0.45
   });
   const text = typeof res?.response === "string" ? res.response : JSON.stringify(res || {});
   return { provider: `cloudflare-ai:${model}`, rawText: text.trim() };
 }
 
-async function callOpenAI(env, message, history, language, toolsJson, screenContext) {
+async function callOpenAI(env, message, history, language, toolsJson, screenContext, extraContext = {}) {
   const model = env.OPENAI_MODEL || "gpt-4o-mini";
   const response = await fetch("https://api.openai.com/v1/responses", {
     method: "POST",
@@ -402,9 +440,9 @@ async function callOpenAI(env, message, history, language, toolsJson, screenCont
     },
     body: JSON.stringify({
       model,
-      instructions: buildSystemPrompt(language, toolsJson, screenContext),
+      instructions: buildSystemPrompt(language, toolsJson, screenContext, extraContext),
       input: [...history, { role: "user", content: message }],
-      max_output_tokens: 650,
+      max_output_tokens: 700,
       store: false
     })
   });
@@ -429,7 +467,7 @@ async function callOpenAI(env, message, history, language, toolsJson, screenCont
   return { provider: `openai:${model}`, rawText: text.trim() };
 }
 
-async function callGeminiRest(env, message, history, language, toolsJson, screenContext, requestedModel = "") {
+async function callGeminiRest(env, message, history, language, toolsJson, screenContext, requestedModel = "", extraContext = {}) {
   const candidateModel = typeof requestedModel === "string" ? requestedModel.trim() : "";
   const model = ALLOWED_GEMINI_MODELS.has(candidateModel)
     ? candidateModel
@@ -447,11 +485,11 @@ async function callGeminiRest(env, message, history, language, toolsJson, screen
     signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      systemInstruction: { parts: [{ text: buildSystemPrompt(language, toolsJson, screenContext) }] },
+      systemInstruction: { parts: [{ text: buildSystemPrompt(language, toolsJson, screenContext, extraContext) }] },
       contents,
       generationConfig: {
         responseMimeType: "application/json",
-        maxOutputTokens: 700
+        maxOutputTokens: 750
       }
     })
   });
@@ -522,6 +560,204 @@ async function recordAuditSafe(env, entry) {
   } catch (err) {
     logStructured("warn", "d1_audit_write_failed", { message: err?.message || "d1 error" });
   }
+}
+
+const ALLOWED_RESEARCH_HOSTS = new Set([
+  "en.wikipedia.org",
+  "api.duckduckgo.com",
+  "api.github.com"
+]);
+
+function isAllowedResearchUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === "https:" && ALLOWED_RESEARCH_HOSTS.has(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+async function fetchSafeJson(url, extraHeaders = {}) {
+  if (!isAllowedResearchUrl(url)) return null;
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      signal: AbortSignal.timeout(9000),
+      headers: {
+        "User-Agent": "ULTRA-AI-Research-Agent/3.0",
+        Accept: "application/json",
+        ...extraHeaders
+      }
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function gatherVerifiedResearchSources(query, mode) {
+  const citations = [];
+  const encoded = encodeURIComponent(query);
+  const wikiSearchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encoded}&srlimit=3&format=json&utf8=1`;
+  const ddgUrl = `https://api.duckduckgo.com/?q=${encoded}&format=json&no_html=1&skip_disambig=1`;
+
+  const tasks = [
+    fetchSafeJson(wikiSearchUrl),
+    fetchSafeJson(ddgUrl)
+  ];
+  if (mode === "REPOSITORY" || mode === "TECHNICAL") {
+    const ghUrl = `https://api.github.com/search/repositories?q=${encoded}&sort=stars&per_page=3`;
+    tasks.push(fetchSafeJson(ghUrl));
+  }
+
+  const [wikiData, ddgData, ghData] = await Promise.all(tasks);
+
+  const wikiHits = wikiData?.query?.search || [];
+  for (const hit of wikiHits.slice(0, 3)) {
+    const title = String(hit?.title || "").trim();
+    const snippet = String(hit?.snippet || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    if (title) {
+      citations.push({
+        title: `${title} — Wikipedia`,
+        url: `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/\s+/g, "_"))}`,
+        snippet: snippet.slice(0, 300),
+        sourceType: "wikipedia"
+      });
+    }
+  }
+
+  if (ddgData?.AbstractText && ddgData?.AbstractURL && String(ddgData.AbstractURL).startsWith("https://")) {
+    citations.push({
+      title: String(ddgData.Heading || query).trim(),
+      url: String(ddgData.AbstractURL).trim(),
+      snippet: String(ddgData.AbstractText).trim().slice(0, 320),
+      sourceType: "duckduckgo"
+    });
+  } else if (Array.isArray(ddgData?.RelatedTopics)) {
+    for (const topic of ddgData.RelatedTopics.slice(0, 2)) {
+      if (topic?.FirstURL && topic?.Text && String(topic.FirstURL).startsWith("https://")) {
+        citations.push({
+          title: String(topic.Text).split(" - ")[0].slice(0, 80),
+          url: String(topic.FirstURL).trim(),
+          snippet: String(topic.Text).trim().slice(0, 260),
+          sourceType: "duckduckgo"
+        });
+      }
+    }
+  }
+
+  if (Array.isArray(ghData?.items)) {
+    for (const repo of ghData.items.slice(0, 3)) {
+      if (repo?.html_url && String(repo.html_url).startsWith("https://")) {
+        citations.push({
+          title: `${repo.full_name} (★ ${repo.stargazers_count || 0})`,
+          url: String(repo.html_url),
+          snippet: String(repo.description || repo.language || "GitHub repository").slice(0, 260),
+          sourceType: "github"
+        });
+      }
+    }
+  }
+
+  return citations;
+}
+
+async function synthesizeResearchReport(env, query, mode, language, citations) {
+  const sourceContext = citations.length > 0
+    ? citations.map((c, idx) => `[${idx + 1}] ${c.title} (${c.url})\nSnippet: ${c.snippet}`).join("\n\n")
+    : "No live web source snippets returned from external endpoints for this exact query.";
+
+  const systemPrompt =
+    "You are ULTRA AI's Deep Research Engine. Synthesize clear, accurate, multi-step research reports. " +
+    `Respond in the language or mixed style matching the user's query (preference: ${language || "Auto"}). ` +
+    "CRITICAL HONESTY: Never invent or fabricate URLs, statistics, or citations. Only reference the verified source snippets provided below, and clearly explain any gaps in 'limitations'. " +
+    "Return valid JSON ONLY with keys: executiveSummary, detailedFindings, contradictions, limitations, recommendations.";
+
+  const userPrompt = `Research Mode: ${mode}\nTopic: ${query}\n\nVerified Retrieved Sources:\n${sourceContext}`;
+
+  if (env.GEMINI_API_KEY) {
+    try {
+      const model = env.GEMINI_MODEL || "gemini-3.8-flash";
+      const gUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+      const res = await fetch(gUrl, {
+        method: "POST",
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+          generationConfig: { responseMimeType: "application/json", maxOutputTokens: 900 }
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+        const parsed = JSON.parse(extractJsonObjectText(rawText));
+        return { provider: `gemini:${model}`, ...parsed };
+      }
+    } catch (err) {
+      logStructured("warn", "gemini_research_failed", { message: err?.message || "unknown" });
+    }
+  }
+
+  if (env.OPENAI_API_KEY) {
+    try {
+      const model = env.OPENAI_MODEL || "gpt-4o-mini";
+      const res = await fetch("https://api.openai.com/v1/responses", {
+        method: "POST",
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+        headers: {
+          Authorization: `Bearer ${env.OPENAI_API_KEY}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          model,
+          instructions: systemPrompt,
+          input: [{ role: "user", content: userPrompt }],
+          max_output_tokens: 900,
+          store: false
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      const rawText = data?.output_text || "{}";
+      const parsed = JSON.parse(extractJsonObjectText(rawText));
+      return { provider: `openai:${model}`, ...parsed };
+    } catch (err) {
+      logStructured("warn", "openai_research_failed", { message: err?.message || "unknown" });
+    }
+  }
+
+  if (env.AI) {
+    const model = env.CF_AI_MODEL || "@cf/meta/llama-3.1-8b-instruct";
+    const res = await env.AI.run(model, {
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt }
+      ],
+      max_tokens: 850,
+      temperature: 0.35
+    });
+    const rawText = typeof res?.response === "string" ? res.response : "{}";
+    let parsed = {};
+    try {
+      parsed = JSON.parse(extractJsonObjectText(rawText));
+    } catch {
+      parsed = { executiveSummary: rawText.slice(0, 600), detailedFindings: rawText };
+    }
+    return { provider: `cloudflare-ai:${model}`, ...parsed };
+  }
+
+  return {
+    provider: "verified-sources-only",
+    executiveSummary: citations.length > 0
+      ? `Retrieved ${citations.length} verified reference(s) for "${query}".`
+      : `No external synthesis AI key is configured on the Worker for "${query}".`,
+    detailedFindings: citations.map((c) => `• ${c.title}: ${c.snippet}`).join("\n"),
+    contradictions: "",
+    limitations: "Configure GEMINI_API_KEY, OPENAI_API_KEY, or [ai] binding on the Worker for full narrative synthesis.",
+    recommendations: "Review the cited primary sources below."
+  };
 }
 
 export default {
@@ -900,6 +1136,61 @@ export default {
       return respond({ ok: false, fallback: true, error: "Neural TTS unavailable" }, 502, rateHeaders);
     }
 
+    if (pathname === "/api/research" && request.method === "POST") {
+      const rate = await checkRateLimit(request, env);
+      const rateHeaders = rate.remaining !== null ? { "X-RateLimit-Remaining": String(rate.remaining) } : {};
+      if (!rate.allowed) {
+        return respond({ ok: false, error: "Rate limit exceeded. Retry in a minute.", limit: rate.limit }, 429, rateHeaders);
+      }
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return respond({ ok: false, error: "Invalid JSON body" }, 400, rateHeaders);
+      }
+      const query = String(body.query || "").trim();
+      if (!query) return respond({ ok: false, error: "Research query is empty" }, 400, rateHeaders);
+      if (query.length > 600) return respond({ ok: false, error: "Research query too long" }, 413, rateHeaders);
+
+      const mode = String(body.mode || "DEEP").toUpperCase();
+      const language = String(body.language || "Auto").slice(0, 40);
+
+      const citations = await gatherVerifiedResearchSources(query, mode);
+      const synthesis = await synthesizeResearchReport(env, query, mode, language, citations);
+
+      if (env.DB) {
+        try {
+          await env.DB.prepare(
+            "INSERT INTO research_logs (id, user_id, mode, query_topic, source_count, provider, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+          )
+            .bind(
+              crypto.randomUUID(),
+              "anonymous",
+              mode.slice(0, 32),
+              query.slice(0, 120),
+              citations.length,
+              String(synthesis.provider || "gateway").slice(0, 64),
+              Date.now()
+            )
+            .run();
+        } catch (err) {
+          logStructured("warn", "d1_research_log_failed", { message: err?.message || "d1 error" });
+        }
+      }
+
+      return respond({
+        ok: true,
+        provider: synthesis.provider || "ultra-research-gateway",
+        mode,
+        executiveSummary: String(synthesis.executiveSummary || "Research completed.").trim(),
+        detailedFindings: String(synthesis.detailedFindings || "").trim(),
+        contradictions: String(synthesis.contradictions || "").trim(),
+        limitations: String(synthesis.limitations || "").trim(),
+        recommendations: String(synthesis.recommendations || "").trim(),
+        citations
+      }, 200, rateHeaders);
+    }
+
     if ((pathname !== "/api/voice" && pathname !== "/") || request.method !== "POST") {
       return respond({ ok: false, error: "Not found" }, 404);
     }
@@ -959,15 +1250,20 @@ export default {
 
     const toolsJson = typeof data.tools === "string" ? data.tools : JSON.stringify(data.tools || []);
     const screenContext = typeof data.screenContext === "string" ? data.screenContext : "";
+    const extraContext = {
+      personality: typeof data.personality === "string" ? data.personality : "",
+      memoryContext: typeof data.memoryContext === "string" ? data.memoryContext : "",
+      awarenessContext: typeof data.awarenessContext === "string" ? data.awarenessContext : ""
+    };
 
     let lastError = null;
     for (const provider of attempts) {
       try {
         const result = provider === "gemini"
-          ? await callGeminiRest(env, message, history, language, toolsJson, screenContext, requestedModel)
+          ? await callGeminiRest(env, message, history, language, toolsJson, screenContext, requestedModel, extraContext)
           : provider === "openai"
-            ? await callOpenAI(env, message, history, language, toolsJson, screenContext)
-            : await callWorkersAI(env, message, history, language, toolsJson, screenContext);
+            ? await callOpenAI(env, message, history, language, toolsJson, screenContext, extraContext)
+            : await callWorkersAI(env, message, history, language, toolsJson, screenContext, extraContext);
         const decision = parseModelOutput(result.rawText);
         return respond({
           ok: true,

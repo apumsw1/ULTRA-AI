@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.AutoMode
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -74,6 +75,8 @@ import com.ultra.assistant.data.UltraSettings
 import com.ultra.assistant.firebase.configureAppCheck
 import com.ultra.assistant.permissions.PermissionManager
 import com.ultra.assistant.tools.PermissionRequirement
+import com.ultra.assistant.ui.AppStrings
+import com.ultra.assistant.ui.UiCopy
 import com.ultra.assistant.ui.UltraViewModel
 import com.ultra.assistant.ui.apps.AppManagerScreen
 import com.ultra.assistant.ui.automation.AutomationScreen
@@ -81,6 +84,7 @@ import com.ultra.assistant.ui.components.AmbientEdgeGlow
 import com.ultra.assistant.ui.components.ChatBackgroundLayer
 import com.ultra.assistant.ui.components.SensitiveConfirmationDialog
 import com.ultra.assistant.ui.home.HomeScreen
+import com.ultra.assistant.ui.intelligence.IntelligenceScreen
 import com.ultra.assistant.ui.settings.SettingsScreen
 import com.ultra.assistant.ui.theme.UltraTheme
 import com.ultra.assistant.ui.tools.ToolsAndControlScreen
@@ -88,6 +92,7 @@ import com.ultra.assistant.ui.voice.VoiceScreen
 
 object UltraRoutes {
     const val HOME = "home"
+    const val BRAIN = "brain"
     const val VOICE = "voice"
     const val CONTROL = "control"
     const val AUTOMATION = "automation"
@@ -101,13 +106,23 @@ private data class NavTab(
     val icon: ImageVector
 )
 
-private val primaryTabs = listOf(
-    NavTab(UltraRoutes.HOME, "Chat", Icons.AutoMirrored.Filled.Chat),
-    NavTab(UltraRoutes.VOICE, "Voice", Icons.Default.Mic),
-    NavTab(UltraRoutes.CONTROL, "Control", Icons.Default.Build),
-    NavTab(UltraRoutes.AUTOMATION, "Auto", Icons.Default.AutoMode),
-    NavTab(UltraRoutes.APPS, "Apps", Icons.Default.Apps),
-    NavTab(UltraRoutes.SETTINGS, "Settings", Icons.Default.Settings)
+private fun phonePrimaryTabs(copy: UiCopy) = listOf(
+    NavTab(UltraRoutes.HOME, copy.tabChat, Icons.AutoMirrored.Filled.Chat),
+    NavTab(UltraRoutes.BRAIN, copy.tabBrain, Icons.Default.Psychology),
+    NavTab(UltraRoutes.VOICE, copy.tabVoice, Icons.Default.Mic),
+    NavTab(UltraRoutes.CONTROL, copy.tabControl, Icons.Default.Build),
+    NavTab(UltraRoutes.AUTOMATION, copy.tabAuto, Icons.Default.AutoMode),
+    NavTab(UltraRoutes.SETTINGS, copy.tabSettings, Icons.Default.Settings)
+)
+
+private fun railPrimaryTabs(copy: UiCopy) = listOf(
+    NavTab(UltraRoutes.HOME, copy.tabChat, Icons.AutoMirrored.Filled.Chat),
+    NavTab(UltraRoutes.BRAIN, copy.tabBrain, Icons.Default.Psychology),
+    NavTab(UltraRoutes.VOICE, copy.tabVoice, Icons.Default.Mic),
+    NavTab(UltraRoutes.CONTROL, copy.tabControl, Icons.Default.Build),
+    NavTab(UltraRoutes.AUTOMATION, copy.tabAuto, Icons.Default.AutoMode),
+    NavTab(UltraRoutes.APPS, copy.tabApps, Icons.Default.Apps),
+    NavTab(UltraRoutes.SETTINGS, copy.tabSettings, Icons.Default.Settings)
 )
 
 class MainActivity : ComponentActivity() {
@@ -221,6 +236,17 @@ fun UltraAuthenticatedShell(
     val permissions by viewModel.permissionSnapshot.collectAsStateWithLifecycle()
     val pendingReminders by viewModel.pendingReminders.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
+    val filteredMemories by viewModel.filteredMemories.collectAsStateWithLifecycle()
+    val memorySearchQuery by viewModel.memorySearchQuery.collectAsStateWithLifecycle()
+    val brainTelemetry by viewModel.brainTelemetry.collectAsStateWithLifecycle()
+    val researchState by viewModel.researchState.collectAsStateWithLifecycle()
+    val savedResearchReports by viewModel.savedResearchReports.collectAsStateWithLifecycle()
+    val awarenessSnapshot by viewModel.awarenessSnapshot.collectAsStateWithLifecycle()
+    val securityAudit by viewModel.securityAudit.collectAsStateWithLifecycle()
+    val feedbackStats by viewModel.feedbackStats.collectAsStateWithLifecycle()
+    val uiCopy = remember(settings.appUiLanguage) { AppStrings.forLanguage(settings.appUiLanguage) }
+    val phoneTabs = remember(uiCopy) { phonePrimaryTabs(uiCopy) }
+    val tabletTabs = remember(uiCopy) { railPrimaryTabs(uiCopy) }
 
     var isServiceRunning by remember { mutableStateOf(VoiceAssistantService.isRunning) }
     var isSessionListening by remember { mutableStateOf(VoiceAssistantService.isSessionListening) }
@@ -517,7 +543,7 @@ fun UltraAuthenticatedShell(
                             tonalElevation = NavigationBarDefaults.Elevation,
                             modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
                         ) {
-                            primaryTabs.forEach { tab ->
+                            phoneTabs.forEach { tab ->
                                 NavigationBarItem(
                                     selected = currentRoute == tab.route,
                                     onClick = {
@@ -544,7 +570,7 @@ fun UltraAuthenticatedShell(
                         NavigationRail(
                             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
                         ) {
-                            primaryTabs.forEach { tab ->
+                            tabletTabs.forEach { tab ->
                                 NavigationRailItem(
                                     selected = currentRoute == tab.route,
                                     onClick = {
@@ -604,6 +630,14 @@ fun UltraAuthenticatedShell(
                                     },
                                     onSubmitCommand = { cmd ->
                                         viewModel.submitCommand(cmd) { report ->
+                                            if (report.voiceConfigChanged && VoiceAssistantService.isRunning) {
+                                                runCatching {
+                                                    context.startService(
+                                                        Intent(context, VoiceAssistantService::class.java)
+                                                            .setAction(VoiceAssistantService.ACTION_REFRESH_VOICE)
+                                                    )
+                                                }
+                                            }
                                             if (settings.autoSpeakChatReplies && report.finalReply.isNotBlank()) {
                                                 speakTextOutLoud(report.finalReply)
                                             }
@@ -631,7 +665,38 @@ fun UltraAuthenticatedShell(
                                         viewModel.updateSpeedProfile(nextProfile)
                                     },
                                     onRequestAllRuntimePermissions = requestAllRuntimePermissions,
-                                    onOpenBatterySettings = { safeStartActivity(PermissionManager.batteryOptimizationSettingsIntent()) }
+                                    onOpenBatterySettings = { safeStartActivity(PermissionManager.batteryOptimizationSettingsIntent()) },
+                                    onOpenBrainScreen = {
+                                        navController.navigate(UltraRoutes.BRAIN) {
+                                            popUpTo(UltraRoutes.HOME) { saveState = true }
+                                            launchSingleTop = true
+                                            restoreState = true
+                                        }
+                                    },
+                                    onSubmitFeedback = viewModel::submitFeedbackRating
+                                )
+                            }
+                            composable(UltraRoutes.BRAIN) {
+                                IntelligenceScreen(
+                                    copy = uiCopy,
+                                    settings = settings,
+                                    brainTelemetry = brainTelemetry,
+                                    feedbackStats = feedbackStats,
+                                    researchState = researchState,
+                                    savedResearchReports = savedResearchReports,
+                                    memories = filteredMemories,
+                                    memorySearchQuery = memorySearchQuery,
+                                    awareness = awarenessSnapshot,
+                                    securityAudit = securityAudit,
+                                    onRunResearch = viewModel::runResearch,
+                                    onDeleteResearchReport = viewModel::deleteResearchReport,
+                                    onOpenUrl = viewModel::openBrowserUrl,
+                                    onMemorySearchChange = viewModel::updateMemorySearchQuery,
+                                    onSaveMemory = viewModel::saveLongTermMemory,
+                                    onTogglePinMemory = viewModel::togglePinMemory,
+                                    onDeleteMemory = viewModel::deleteMemory,
+                                    onClearAllMemories = viewModel::clearAllPersistedAndSessionMemories,
+                                    onRunRetentionPurge = viewModel::runRetentionPurge
                                 )
                             }
                             composable(UltraRoutes.VOICE) {
@@ -690,7 +755,10 @@ fun UltraAuthenticatedShell(
                                     onOpenAccessibilitySettings = { safeStartActivity(PermissionManager.accessibilitySettingsIntent()) },
                                     onOpenNotificationSettings = { safeStartActivity(PermissionManager.notificationListenerSettingsIntent()) },
                                     onClearNotifications = viewModel::clearNotifications,
-                                    onPrepareSmsDraft = viewModel::prepareSmsDraft
+                                    onPrepareSmsDraft = viewModel::prepareSmsDraft,
+                                    installedApps = installedApps,
+                                    onLaunchApp = viewModel::launchApp,
+                                    onOpenAppInfo = viewModel::openAppInfo
                                 )
                             }
                             composable(UltraRoutes.AUTOMATION) {
@@ -715,6 +783,7 @@ fun UltraAuthenticatedShell(
                             }
                             composable(UltraRoutes.SETTINGS) {
                                 SettingsScreen(
+                                    copy = uiCopy,
                                     isOnline = isOnline,
                                     isReconnecting = isReconnecting,
                                     settings = settings,
@@ -726,6 +795,10 @@ fun UltraAuthenticatedShell(
                                     onlineDiagnostic = onlineDiagnostic,
                                     workerHealthStatus = workerHealthStatus,
                                     onUpdateUserDisplayName = viewModel::updateUserDisplayName,
+                                    onSelectAppUiLanguage = viewModel::updateAppUiLanguage,
+                                    onUpdatePersonality = viewModel::updatePersonalityConfig,
+                                    onUpdateLongTermMemoryConfig = viewModel::updateLongTermMemoryConfig,
+                                    onRunRetentionPurge = viewModel::runRetentionPurge,
                                     onUpdateOperatingMode = viewModel::updateOperatingMode,
                                     onUpdateSpeedProfile = viewModel::updateSpeedProfile,
                                     onUpdateAiConfig = viewModel::updateAiConfig,

@@ -344,7 +344,7 @@ fun VoiceScreen(
                 }
 
                 Text(
-                    text = "Online mode captures silent VAD audio (no recognizer chimes) with multilingual BN/HI/EN code-switching and Neural TTS via Firebase AI Logic with automatic Cloudflare Worker gateway routing.",
+                    text = "Online mode captures silent VAD audio with full mix BN/HI/EN/Banglish/Hinglish understanding and Neural TTS. Say 'মেয়ে ভয়েস করো', 'male voice', or 'jarvis mode' anytime to switch.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -366,11 +366,16 @@ fun VoiceScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    listOf("Auto", "English", "বাংলা", "हिन्दी").forEach { lang ->
+                    listOf("Auto" to "Auto (Full Mix)", "English" to "English", "বাংলা" to "বাংলা", "हिन्दी" to "हिन्दी").forEach { (value, label) ->
+                        val isSelected = if (value == "Auto") {
+                            settings.language.startsWith("Auto", ignoreCase = true)
+                        } else {
+                            settings.language.equals(value, ignoreCase = true)
+                        }
                         FilterChip(
-                            selected = settings.language.equals(lang, ignoreCase = true),
-                            onClick = { onSelectLanguage(lang) },
-                            label = { Text(lang) }
+                            selected = isSelected,
+                            onClick = { onSelectLanguage(value) },
+                            label = { Text(label) }
                         )
                     }
                 }

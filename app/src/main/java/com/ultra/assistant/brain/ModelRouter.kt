@@ -14,6 +14,9 @@ import com.google.firebase.ai.type.SpeechConfig
 import com.google.firebase.ai.type.Voice
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.appcheck.FirebaseAppCheck
+import com.google.firebase.auth.FirebaseAuth
+import com.ultra.assistant.BuildConfig
 import com.ultra.assistant.data.AiProviderMode
 import com.ultra.assistant.data.AiSpeedProfile
 import com.ultra.assistant.data.LocalSettingsRepository
@@ -32,8 +35,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -58,6 +63,18 @@ data class TtsAudioPayload(
     override fun hashCode(): Int = 31 * pcmBytes.contentHashCode() + sampleRate
 }
 
+data class WorkerHealthSnapshot(
+    val checked: Boolean = false,
+    val workerConnected: Boolean = false,
+    val authVerified: Boolean = false,
+    val authConfiguredOnServer: Boolean = false,
+    val geminiConnected: Boolean = false,
+    val workersAiConnected: Boolean = false,
+    val openaiConnected: Boolean = false,
+    val version: String = "",
+    val statusMessage: String = ""
+)
+
 class ModelRouter(
     private val settingsRepository: LocalSettingsRepository,
     private val networkMonitor: NetworkMonitor? = null
@@ -80,6 +97,9 @@ class ModelRouter(
     private val _lastUsedProvider = MutableStateFlow("Auto")
     val lastUsedProviderFlow: StateFlow<String> = _lastUsedProvider.asStateFlow()
 
+    private val _workerHealthSnapshot = MutableStateFlow(WorkerHealthSnapshot())
+    val workerHealthSnapshotFlow: StateFlow<WorkerHealthSnapshot> = _workerHealthSnapshot.asStateFlow()
+
     @Volatile
     private var firebaseAiRejectedForSession: Boolean = false
 
@@ -99,6 +119,7 @@ class ModelRouter(
         firebaseAiRejectedForSession = false
         firebaseNeuralTtsRejectedForSession = false
         workerTtsUnavailableForSession = false
+        _workerHealthSnapshot.value = WorkerHealthSnapshot()
     }
 
     fun shouldAttemptNeuralSpeech(mode: AiProviderMode): Boolean {
@@ -109,6 +130,20 @@ class ModelRouter(
             !firebaseAiRejectedForSession &&
             !firebaseNeuralTtsRejectedForSession
         return workerEligible || firebaseEligible
+    }
+
+    private fun requireWorkerToken(rawToken: String?): String {
+        val token = UltraSettings.resolveWorkerAuthToken(rawToken)
+
+        if (token.isBlank() || token == "ULTRA_AUTH_TOKEN_NOT_SET") {
+            throw IllegalStateException(
+                "ULTRA AI authentication token is missing. " +
+                    "Configure the Worker token in Settings or rebuild the APK " +
+                    "with the GitHub Secret ULTRA_AUTH_TOKEN."
+            )
+        }
+
+        return token
     }
 
     private val decisionSchema = Schema.obj(
@@ -278,7 +313,10 @@ class ModelRouter(
     ): Result<TtsAudioPayload> = withContext(Dispatchers.IO) {
         try {
             val endpoint = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/api/tts")
-            val effectiveToken = UltraSettings.resolveWorkerAuthToken(authToken)
+            val effectiveToken = runCatching { requireWorkerToken(authToken) }.getOrElse { err ->
+                workerTtsUnavailableForSession = true
+                return@withContext Result.failure(err)
+            }
             val bodyJson = JSONObject().apply {
                 put("text", text)
                 put("gender", gender.name)
@@ -288,16 +326,23 @@ class ModelRouter(
             val reqBuilder = Request.Builder()
                 .url(endpoint)
                 .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            if (effectiveToken.isNotBlank()) {
-                reqBuilder.header("Authorization", "Bearer $effectiveToken")
-            }
+            attachWorkerHeaders(reqBuilder, effectiveToken)
             httpClient.newCall(reqBuilder.build()).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     if (response.code in setOf(401, 403, 404, 405, 501, 503)) {
                         workerTtsUnavailableForSession = true
                     }
-                    return@withContext Result.failure(IllegalStateException(parseWorkerError(response.code, raw)))
+                    val parsedErr = parseWorkerError(response.code, raw)
+                    if (response.code == 401 || response.code == 403) {
+                        _workerHealthSnapshot.value = _workerHealthSnapshot.value.copy(
+                            checked = true,
+                            workerConnected = true,
+                            authVerified = false,
+                            statusMessage = parsedErr
+                        )
+                    }
+                    return@withContext Result.failure(IllegalStateException(parsedErr))
                 }
                 val obj = JSONObject(raw)
                 val audioB64 = obj.optString("audioBase64", "").trim()
@@ -410,7 +455,16 @@ class ModelRouter(
     ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
         try {
             val endpoint = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/api/transcribe")
-            val effectiveToken = UltraSettings.resolveWorkerAuthToken(authToken)
+            val effectiveToken = runCatching { requireWorkerToken(authToken) }.getOrElse { err ->
+                val msg = sanitizeOnlineError(err.message ?: MISSING_WORKER_TOKEN_MSG)
+                _onlineDiagnostic.value = msg
+                _workerHealthSnapshot.value = _workerHealthSnapshot.value.copy(
+                    checked = true,
+                    authVerified = false,
+                    statusMessage = msg
+                )
+                return@withContext Result.failure(err)
+            }
             val audioB64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
             val bodyJson = JSONObject().apply {
                 put("audioBase64", audioB64)
@@ -421,14 +475,20 @@ class ModelRouter(
             val reqBuilder = Request.Builder()
                 .url(endpoint)
                 .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            if (effectiveToken.isNotBlank()) {
-                reqBuilder.header("Authorization", "Bearer $effectiveToken")
-            }
+            attachWorkerHeaders(reqBuilder, effectiveToken)
             httpClient.newCall(reqBuilder.build()).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val friendlyErr = parseWorkerError(response.code, raw)
                     _onlineDiagnostic.value = friendlyErr
+                    if (response.code == 401 || response.code == 403) {
+                        _workerHealthSnapshot.value = _workerHealthSnapshot.value.copy(
+                            checked = true,
+                            workerConnected = true,
+                            authVerified = false,
+                            statusMessage = friendlyErr
+                        )
+                    }
                     return@withContext Result.failure(IllegalStateException(friendlyErr))
                 }
                 val obj = JSONObject(raw)
@@ -719,7 +779,16 @@ Instructions:
                 }
             }
         val endpoint = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/api/voice")
-        val effectiveToken = UltraSettings.resolveWorkerAuthToken(authToken)
+        val effectiveToken = runCatching { requireWorkerToken(authToken) }.getOrElse { err ->
+            val msg = sanitizeOnlineError(err.message ?: MISSING_WORKER_TOKEN_MSG)
+            _onlineDiagnostic.value = msg
+            _workerHealthSnapshot.value = _workerHealthSnapshot.value.copy(
+                checked = true,
+                authVerified = false,
+                statusMessage = msg
+            )
+            return@withContext Result.failure(err)
+        }
         val historyArray = JSONArray().apply {
             dedupedHistory.forEach { (role, content) ->
                 put(JSONObject().put("role", role).put("content", content.take(1500)))
@@ -756,9 +825,7 @@ Instructions:
                 val reqBuilder = Request.Builder()
                     .url(endpoint)
                     .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                if (effectiveToken.isNotBlank()) {
-                    reqBuilder.header("Authorization", "Bearer $effectiveToken")
-                }
+                attachWorkerHeaders(reqBuilder, effectiveToken)
                 httpClient.newCall(reqBuilder.build()).execute().use { response ->
                     val raw = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
@@ -771,6 +838,14 @@ Instructions:
                         }
                         val friendlyErr = parseWorkerError(response.code, raw)
                         _onlineDiagnostic.value = friendlyErr
+                        if (response.code == 401 || response.code == 403 || response.code == 503) {
+                            _workerHealthSnapshot.value = _workerHealthSnapshot.value.copy(
+                                checked = true,
+                                workerConnected = true,
+                                authVerified = false,
+                                statusMessage = friendlyErr
+                            )
+                        }
                         return@withContext Result.failure(IllegalStateException(friendlyErr))
                     }
                     val parsed = parseWorkerAgentResponse(raw)
@@ -778,6 +853,11 @@ Instructions:
                         _lastUsedProvider.value = label.removePrefix("Online • ")
                         _lastStreamProvider.value = label
                         _onlineDiagnostic.value = "Connected ($label)"
+                        _workerHealthSnapshot.value = _workerHealthSnapshot.value.copy(
+                            checked = true,
+                            workerConnected = true,
+                            authVerified = true
+                        )
                     }.onFailure { err ->
                         _onlineDiagnostic.value = sanitizeOnlineError(err.message ?: "Gateway error")
                     }
@@ -794,6 +874,12 @@ Instructions:
                 }
                 val msg = sanitizeOnlineError("Cloudflare Worker unreachable: ${e.message ?: "network error"}")
                 _onlineDiagnostic.value = msg
+                _workerHealthSnapshot.value = _workerHealthSnapshot.value.copy(
+                    checked = true,
+                    workerConnected = false,
+                    authVerified = false,
+                    statusMessage = msg
+                )
                 Log.w(TAG, msg)
                 return@withContext Result.failure(IllegalStateException(msg))
             } catch (e: Exception) {
@@ -808,36 +894,120 @@ Instructions:
 
     suspend fun testWorkerHealth(baseUrl: String, authToken: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val targetUrl = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/health")
-            val effectiveToken = UltraSettings.resolveWorkerAuthToken(authToken)
-            val reqBuilder = Request.Builder().url(targetUrl).get()
-            if (effectiveToken.isNotBlank()) {
-                reqBuilder.header("Authorization", "Bearer $effectiveToken")
-            }
-            httpClient.newCall(reqBuilder.build()).execute().use { response ->
+            val healthUrl = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/health")
+            val statusUrl = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/api/status")
+
+            var version = "3.x"
+            var statusText = "online"
+            var authReady = false
+            var aiReady = false
+            var geminiReady = false
+            var openAiReady = false
+
+            val healthReq = Request.Builder().url(healthUrl).get().build()
+            httpClient.newCall(healthReq).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val errMsg = parseWorkerError(response.code, raw)
+                    _workerHealthSnapshot.value = WorkerHealthSnapshot(
+                        checked = true,
+                        workerConnected = false,
+                        authVerified = false,
+                        statusMessage = errMsg
+                    )
                     throw IllegalStateException(errMsg)
                 }
-                val summary = runCatching {
-                    val json = JSONObject(raw)
+                val json = runCatching { JSONObject(raw) }.getOrNull()
+                if (json != null) {
                     val providers = json.optJSONObject("providers")
-                    val aiReady = json.optBoolean("workersAiConfigured", json.optBoolean("aiConfigured", providers?.optBoolean("workersAi") ?: false))
-                    val geminiReady = json.optBoolean("geminiConfigured", providers?.optBoolean("gemini") ?: false)
-                    val openAiReady = json.optBoolean("openaiConfigured", providers?.optBoolean("openai") ?: false)
-                    val authReady = json.optBoolean("authConfigured", false)
-                    val version = json.optString("version", "").ifBlank { "3.x" }
-                    val statusText = json.optString("status", "online").ifBlank { "online" }
-                    "v$version, Status=$statusText, Auth=$authReady, AI=$aiReady, Gemini=$geminiReady, OpenAI=$openAiReady"
-                }.getOrElse {
-                    raw.trim().take(60).ifBlank { "Online" }
+                    aiReady = json.optBoolean("workersAiConfigured", json.optBoolean("aiConfigured", providers?.optBoolean("workersAi") ?: false))
+                    geminiReady = json.optBoolean("geminiConfigured", providers?.optBoolean("gemini") ?: false)
+                    openAiReady = json.optBoolean("openaiConfigured", providers?.optBoolean("openai") ?: false)
+                    authReady = json.optBoolean("authConfigured", false)
+                    version = json.optString("version", "").ifBlank { "3.x" }
+                    statusText = json.optString("status", "online").ifBlank { "online" }
                 }
-                _onlineDiagnostic.value = "Health OK ($summary)"
-                return@runCatching "Health OK • Cloudflare Gateway Ready ($summary)"
             }
+
+            val effectiveToken = runCatching { requireWorkerToken(authToken) }.getOrElse { err ->
+                val msg = sanitizeOnlineError(err.message ?: "Worker v$version reachable, but authentication token missing")
+                _workerHealthSnapshot.value = WorkerHealthSnapshot(
+                    checked = true,
+                    workerConnected = true,
+                    authVerified = false,
+                    authConfiguredOnServer = authReady,
+                    geminiConnected = geminiReady,
+                    workersAiConnected = aiReady,
+                    openaiConnected = openAiReady,
+                    version = version,
+                    statusMessage = msg
+                )
+                throw err
+            }
+
+            val statusReqBuilder = Request.Builder().url(statusUrl).get()
+            attachWorkerHeaders(statusReqBuilder, effectiveToken)
+            httpClient.newCall(statusReqBuilder.build()).execute().use { authResponse ->
+                val authRaw = authResponse.body?.string().orEmpty()
+                if (!authResponse.isSuccessful) {
+                    val errMsg = parseWorkerError(authResponse.code, authRaw)
+                    _workerHealthSnapshot.value = WorkerHealthSnapshot(
+                        checked = true,
+                        workerConnected = true,
+                        authVerified = false,
+                        authConfiguredOnServer = authReady,
+                        geminiConnected = geminiReady,
+                        workersAiConnected = aiReady,
+                        openaiConnected = openAiReady,
+                        version = version,
+                        statusMessage = errMsg
+                    )
+                    throw IllegalStateException(errMsg)
+                }
+                val authJson = runCatching { JSONObject(authRaw) }.getOrNull()
+                val verified = authJson?.optBoolean("ok", true) ?: true
+                if (!verified) {
+                    val errMsg = sanitizeOnlineError(authJson.optString("error", "Authentication verification failed"))
+                    _workerHealthSnapshot.value = WorkerHealthSnapshot(
+                        checked = true,
+                        workerConnected = true,
+                        authVerified = false,
+                        authConfiguredOnServer = authReady,
+                        geminiConnected = geminiReady,
+                        workersAiConnected = aiReady,
+                        openaiConnected = openAiReady,
+                        version = version,
+                        statusMessage = errMsg
+                    )
+                    throw IllegalStateException(errMsg)
+                }
+            }
+
+            val summary = "v$version, Status=$statusText, Auth=Verified, AI=$aiReady, Gemini=$geminiReady, OpenAI=$openAiReady"
+            _workerHealthSnapshot.value = WorkerHealthSnapshot(
+                checked = true,
+                workerConnected = true,
+                authVerified = true,
+                authConfiguredOnServer = authReady,
+                geminiConnected = geminiReady,
+                workersAiConnected = aiReady,
+                openaiConnected = openAiReady,
+                version = version,
+                statusMessage = "Health OK • Auth Verified ($summary)"
+            )
+            _onlineDiagnostic.value = "Connected (Worker v$version • Auth Verified)"
+            return@runCatching "Health OK • Auth Verified ($summary)"
         }.onFailure { err ->
-            _onlineDiagnostic.value = sanitizeOnlineError(err.message ?: "Health check failed")
+            val cleanErr = sanitizeOnlineError(err.message ?: "Health check failed")
+            _onlineDiagnostic.value = cleanErr
+            if (!_workerHealthSnapshot.value.checked) {
+                _workerHealthSnapshot.value = WorkerHealthSnapshot(
+                    checked = true,
+                    workerConnected = false,
+                    authVerified = false,
+                    statusMessage = cleanErr
+                )
+            }
         }
     }
 
@@ -945,37 +1115,11 @@ Instructions:
         AiSpeedProfile.DEEP_THINK -> 60_000L
     }
 
-    private fun parseWorkerError(code: Int, rawBody: String): String {
-        val jsonMsg = runCatching {
-            val obj = JSONObject(rawBody)
-            val err = obj.optString("error").trim()
-            val detail = obj.optString("provider_message").ifBlank { obj.optString("detail") }.trim()
-            val pCode = obj.optString("provider_code").trim()
-            when {
-                code == 401 || code == 403 -> "Worker auth failed (HTTP $code): ${err.ifBlank { "check Bearer token" }}"
-                code == 503 -> "Worker configuration error (HTTP 503): ${err.ifBlank { "missing server secret or binding" }}"
-                code == 504 -> "Gateway upstream timeout (HTTP 504): ${err.ifBlank { "try again" }}"
-                pCode == "credit_balance_exhausted" || code == 429 ->
-                    "Cloudflare gateway quota exhausted (HTTP $code)"
-                err.isNotBlank() && detail.isNotBlank() -> "$err: ${detail.take(90)}"
-                err.isNotBlank() -> "$err (HTTP $code)"
-                else -> "Gateway HTTP $code"
-            }
-        }.getOrNull()
-        val fallback = when (code) {
-            401, 403 -> "Worker auth failed (HTTP $code): invalid or missing Bearer token"
-            429 -> "Cloudflare gateway quota exhausted (HTTP 429)"
-            503 -> "Worker configuration error (HTTP 503)"
-            504 -> "Gateway upstream timeout (HTTP 504)"
-            else -> "Gateway HTTP $code"
-        }
-        return sanitizeOnlineError(jsonMsg ?: fallback)
-    }
+    private fun parseWorkerError(code: Int, rawBody: String): String =
+        parseWorkerHttpError(code, rawBody)
 
-    private fun sanitizeOnlineError(raw: String): String {
-        val clean = raw.replace(Regex("\\s+"), " ").trim()
-        return clean.take(140).ifBlank { "Online connection error" }
-    }
+    private fun sanitizeOnlineError(raw: String): String =
+        scrubSensitiveErrorText(raw)
 
     private fun parseDecisionJson(rawJson: String): ReasoningDecision {
         val json = JSONObject(rawJson)
@@ -1087,6 +1231,67 @@ $userMessage
 
     companion object {
         const val GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
+        const val MISSING_WORKER_TOKEN_MSG = "Worker authentication token missing (configure ULTRA_AUTH_TOKEN in Settings or build secrets)"
+
+        suspend fun attachWorkerHeaders(reqBuilder: Request.Builder, bearerToken: String) {
+            reqBuilder.header("Authorization", "Bearer $bearerToken")
+            reqBuilder.header("X-Ultra-Client", "android/${BuildConfig.VERSION_NAME}")
+            val firebaseReady = runCatching { FirebaseApp.getApps(FirebaseApp.getInstance().applicationContext).isNotEmpty() }
+                .getOrElse { runCatching { FirebaseApp.getInstance() }.isSuccess }
+            if (!firebaseReady) return
+            val idToken = runCatching {
+                val user = FirebaseAuth.getInstance().currentUser ?: return@runCatching null
+                withTimeoutOrNull(350L) { user.getIdToken(false).await() }?.token
+            }.getOrNull()
+            if (!idToken.isNullOrBlank()) {
+                reqBuilder.header("X-Firebase-Auth", idToken)
+            }
+            val appCheckToken = runCatching {
+                withTimeoutOrNull(350L) { FirebaseAppCheck.getInstance().getAppCheckToken(false).await() }?.token
+            }.getOrNull()
+            if (!appCheckToken.isNullOrBlank()) {
+                reqBuilder.header("X-Firebase-AppCheck", appCheckToken)
+            }
+        }
+
+        fun scrubSensitiveErrorText(raw: String): String {
+            val clean = raw
+                .replace(Regex("Bearer\\s+[A-Za-z0-9._~+/=-]+", RegexOption.IGNORE_CASE), "Bearer [REDACTED]")
+                .replace(Regex("\\bAIza[0-9A-Za-z_-]{12,}"), "[REDACTED_KEY]")
+                .replace(Regex("\\bsk-[A-Za-z0-9_-]{10,}"), "[REDACTED_KEY]")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            return clean.take(160).ifBlank { "Online connection error" }
+        }
+
+        fun parseWorkerHttpError(code: Int, rawBody: String): String {
+            val jsonMsg = runCatching {
+                val obj = JSONObject(rawBody)
+                val err = obj.optString("error").trim()
+                val detail = obj.optString("provider_message").ifBlank { obj.optString("detail") }.trim()
+                val pCode = obj.optString("provider_code").trim()
+                when {
+                    code == 401 -> "Authentication failed (HTTP 401): ${err.ifBlank { "invalid or missing ULTRA_AUTH_TOKEN" }}"
+                    code == 403 -> "Authentication forbidden (HTTP 403): ${err.ifBlank { "access denied" }}"
+                    code == 503 -> "Worker configuration error (HTTP 503): ${err.ifBlank { "missing server secret or binding" }}"
+                    code == 504 -> "Gateway upstream timeout (HTTP 504): ${err.ifBlank { "try again" }}"
+                    pCode == "credit_balance_exhausted" || code == 429 ->
+                        "Cloudflare gateway quota exhausted (HTTP $code)"
+                    err.isNotBlank() && detail.isNotBlank() -> "$err: ${detail.take(90)}"
+                    err.isNotBlank() -> "$err (HTTP $code)"
+                    else -> "Gateway HTTP $code"
+                }
+            }.getOrNull()
+            val fallback = when (code) {
+                401 -> "Authentication failed (HTTP 401): invalid or missing ULTRA_AUTH_TOKEN"
+                403 -> "Authentication forbidden (HTTP 403): access denied"
+                429 -> "Cloudflare gateway quota exhausted (HTTP 429)"
+                503 -> "Worker configuration error (HTTP 503)"
+                504 -> "Gateway upstream timeout (HTTP 504)"
+                else -> "Gateway HTTP $code"
+            }
+            return scrubSensitiveErrorText(jsonMsg ?: fallback)
+        }
 
         fun selectGeminiTtsVoiceName(gender: VoiceGender): String = when (gender) {
             VoiceGender.FEMALE -> "Sulafat"

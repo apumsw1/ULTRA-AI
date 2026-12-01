@@ -52,6 +52,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.ultra.assistant.BuildConfig
 import com.ultra.assistant.R
+import com.ultra.assistant.brain.WorkerHealthSnapshot
 import com.ultra.assistant.control.DeviceInfoReport
 import com.ultra.assistant.data.AiOperatingMode
 import com.ultra.assistant.data.AiProviderMode
@@ -88,6 +89,7 @@ fun SettingsScreen(
     sessions: List<ConversationSessionEntity>,
     onlineDiagnostic: String,
     workerHealthStatus: String?,
+    workerHealthSnapshot: WorkerHealthSnapshot = WorkerHealthSnapshot(),
     onUpdateUserDisplayName: (String) -> Unit,
     onSelectAppUiLanguage: (String) -> Unit,
     onUpdatePersonality: (AssistantPersonality, String) -> Unit,
@@ -129,8 +131,8 @@ fun SettingsScreen(
     var workerUrl by remember(settings.workerEndpoint) { mutableStateOf(settings.workerEndpoint) }
     var workerToken by remember(settings.workerAuthToken) { mutableStateOf(settings.workerAuthToken) }
     var showWorkerToken by remember { mutableStateOf(false) }
-    val hasBuildTimeWorkerToken = BuildConfig.ULTRA_AUTH_TOKEN.isNotBlank() &&
-        BuildConfig.ULTRA_AUTH_TOKEN != "ULTRA_AUTH_TOKEN_NOT_SET"
+    val hasEffectiveWorkerToken = UltraSettings.hasWorkerAuthToken(workerToken)
+    val hasBuildTimeWorkerToken = UltraSettings.isBuildTimeTokenConfigured()
     var wakePhrase by remember(settings.wakePhrase) { mutableStateOf(settings.wakePhrase) }
     var speed by remember(settings.voiceSpeed) { mutableFloatStateOf(settings.voiceSpeed) }
     var pitch by remember(settings.voicePitch) { mutableFloatStateOf(settings.voicePitch) }
@@ -154,16 +156,62 @@ fun SettingsScreen(
                     Text(copy.settingsAiBrainTitle, style = MaterialTheme.typography.titleMedium)
                     StatusPill(
                         label = when {
+                            settings.operatingMode == AiOperatingMode.OFFLINE -> "OFFLINE MODE ACTIVE"
                             isReconnecting -> "RECONNECTING"
-                            isOnline -> "NETWORK ONLINE"
+                            isOnline -> "ONLINE MODE ACTIVE"
                             else -> "OFFLINE"
                         },
                         color = when {
+                            settings.operatingMode == AiOperatingMode.OFFLINE -> AmberWarning
                             isReconnecting -> ArcCyan
                             isOnline -> EmeraldVerified
                             else -> AmberWarning
                         }
                     )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .testTag("settings_connection_pills"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StatusPill(
+                        label = when {
+                            !workerHealthSnapshot.checked -> "Worker: Ready to Test"
+                            workerHealthSnapshot.workerConnected -> "Worker Connected"
+                            else -> "Worker Unreachable"
+                        },
+                        color = when {
+                            !workerHealthSnapshot.checked -> ArcCyan
+                            workerHealthSnapshot.workerConnected -> EmeraldVerified
+                            else -> CrimsonAlert
+                        }
+                    )
+                    StatusPill(
+                        label = when {
+                            workerHealthSnapshot.authVerified -> "Authentication Verified"
+                            !hasEffectiveWorkerToken -> "Token Missing"
+                            workerHealthSnapshot.checked -> "Auth Failed"
+                            else -> "Token Configured"
+                        },
+                        color = when {
+                            workerHealthSnapshot.authVerified -> EmeraldVerified
+                            !hasEffectiveWorkerToken -> AmberWarning
+                            workerHealthSnapshot.checked -> CrimsonAlert
+                            else -> ArcCyan
+                        }
+                    )
+                    if (workerHealthSnapshot.checked) {
+                        StatusPill(
+                            label = if (workerHealthSnapshot.geminiConnected) "Gemini Connected" else "Gemini Off",
+                            color = if (workerHealthSnapshot.geminiConnected) EmeraldVerified else AmberWarning
+                        )
+                        StatusPill(
+                            label = if (workerHealthSnapshot.workersAiConnected) "Workers AI Connected" else "Workers AI Off",
+                            color = if (workerHealthSnapshot.workersAiConnected) EmeraldVerified else AmberWarning
+                        )
+                    }
                 }
 
                 Text(copy.settingsOperatingMode, style = MaterialTheme.typography.labelMedium, color = ArcCyan)

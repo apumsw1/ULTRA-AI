@@ -87,6 +87,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ultra.assistant.R
 import com.ultra.assistant.brain.AgentExecutionReport
+import com.ultra.assistant.brain.WorkerHealthSnapshot
 import com.ultra.assistant.data.AiOperatingMode
 import com.ultra.assistant.data.AiSpeedProfile
 import com.ultra.assistant.data.UltraSettings
@@ -115,6 +116,7 @@ fun HomeScreen(
     liveAgentStatus: String,
     onlineDiagnostic: String,
     lastUsedProvider: String = "Auto",
+    workerHealthSnapshot: WorkerHealthSnapshot = WorkerHealthSnapshot(),
     latestReport: AgentExecutionReport?,
     conversations: List<ConversationMessageEntity>,
     sessions: List<ConversationSessionEntity>,
@@ -465,9 +467,9 @@ fun HomeScreen(
                     )
                     JarvisChip(
                         label = when (settings.operatingMode) {
-                            AiOperatingMode.OFFLINE -> "AI: Offline"
-                            AiOperatingMode.ONLINE -> if (isOnline) "AI: $lastUsedProvider" else "AI: Online (No Net)"
-                            AiOperatingMode.AUTO -> if (isOnline) "AI: ${settings.aiProviderMode.name.take(6)} • $lastUsedProvider".take(28) else "AI: Offline"
+                            AiOperatingMode.OFFLINE -> "Offline Mode Active"
+                            AiOperatingMode.ONLINE -> if (isOnline) "Online Mode • $lastUsedProvider" else "Online (No Net)"
+                            AiOperatingMode.AUTO -> if (isOnline) "Online Mode • $lastUsedProvider".take(28) else "Offline Mode Active"
                         },
                         accent = when {
                             isReconnecting -> ArcCyan
@@ -477,6 +479,21 @@ fun HomeScreen(
                         onClick = onCycleOperatingMode,
                         testTag = "home_mode_chip"
                     )
+                    if (effectiveOnline && workerHealthSnapshot.checked) {
+                        JarvisChip(
+                            label = when {
+                                workerHealthSnapshot.workerConnected && workerHealthSnapshot.authVerified -> "Worker: Auth Verified"
+                                workerHealthSnapshot.workerConnected -> "Worker: Auth Required"
+                                else -> "Worker: Unreachable"
+                            },
+                            accent = when {
+                                workerHealthSnapshot.workerConnected && workerHealthSnapshot.authVerified -> EmeraldVerified
+                                else -> AmberWarning
+                            },
+                            onClick = onCycleOperatingMode,
+                            testTag = "home_worker_auth_chip"
+                        )
+                    }
                     JarvisChip(
                         label = when (settings.aiSpeedProfile) {
                             AiSpeedProfile.TURBO -> "⚡ Turbo"

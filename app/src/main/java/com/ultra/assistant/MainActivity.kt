@@ -230,6 +230,7 @@ fun UltraAuthenticatedShell(
     val onlineDiagnostic by viewModel.onlineDiagnostic.collectAsStateWithLifecycle()
     val lastUsedProvider by viewModel.lastUsedProvider.collectAsStateWithLifecycle()
     val workerHealthStatus by viewModel.workerHealthStatus.collectAsStateWithLifecycle()
+    val workerHealthSnapshot by viewModel.workerHealthSnapshot.collectAsStateWithLifecycle()
     val notifications by viewModel.notifications.collectAsStateWithLifecycle()
     val screenSnapshot by viewModel.screenSnapshot.collectAsStateWithLifecycle()
     val isBusy by viewModel.isAgentBusy.collectAsStateWithLifecycle()
@@ -626,6 +627,7 @@ fun UltraAuthenticatedShell(
                                     liveAgentStatus = liveAgentStatus,
                                     onlineDiagnostic = onlineDiagnostic,
                                     lastUsedProvider = lastUsedProvider,
+                                    workerHealthSnapshot = workerHealthSnapshot,
                                     latestReport = latestReport,
                                     conversations = conversations,
                                     sessions = sessions,
@@ -812,6 +814,7 @@ fun UltraAuthenticatedShell(
                                     sessions = sessions,
                                     onlineDiagnostic = onlineDiagnostic,
                                     workerHealthStatus = workerHealthStatus,
+                                    workerHealthSnapshot = workerHealthSnapshot,
                                     onUpdateUserDisplayName = viewModel::updateUserDisplayName,
                                     onSelectAppUiLanguage = viewModel::updateAppUiLanguage,
                                     onUpdatePersonality = viewModel::updatePersonalityConfig,

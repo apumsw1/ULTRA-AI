@@ -5,15 +5,17 @@
  */
 
 const WORKER_BASE_URL = "https://ultra-ai-voice.ultraloader.workers.dev/";
-const WORKER_VERSION = "3.1.0";
+const WORKER_VERSION = "3.2.0";
 const UPSTREAM_TIMEOUT_MS = 25000;
 const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
 const DEFAULT_GEMINI_TRANSCRIBE_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-tts";
-const ALLOWED_GEMINI_MODELS = new Set([
+const ALLOWED_GEMINI_CHAT_MODELS = new Set([
   "gemini-3.8-flash",
   "gemini-3.5-flash-lite",
-  "gemini-4-argon",
+  "gemini-4-argon"
+]);
+const ALLOWED_GEMINI_TTS_MODELS = new Set([
   "gemini-3.8-flash-tts",
   "gemini-3.8-flash-lite-tts"
 ]);
@@ -33,7 +35,7 @@ function resolveCorsHeaders(request, env) {
   return {
     "Access-Control-Allow-Origin": allowOrigin,
     "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Ultra-Client",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Ultra-Client, X-Firebase-AppCheck, X-Firebase-Auth",
     "Cache-Control": "no-store",
     "Vary": "Origin",
     "Content-Type": "application/json; charset=utf-8"
@@ -224,12 +226,37 @@ function reply(data, status = 200, request = null, env = null, extraHeaders = {}
   });
 }
 
+function redactLogValue(val) {
+  if (val === null || val === undefined) return val;
+  if (typeof val === "string") {
+    return val
+      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+      .replace(/\bAIza[0-9A-Za-z_-]{12,}/g, "[REDACTED_KEY]")
+      .replace(/\bsk-[A-Za-z0-9_-]{10,}/g, "[REDACTED_KEY]")
+      .replace(/\bghp_[0-9A-Za-z]{12,}/g, "[REDACTED_KEY]");
+  }
+  if (Array.isArray(val)) return val.map(redactLogValue);
+  if (typeof val === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (/^(authorization|token|auth_token|ultra_auth_token|api_?key|secret|password)$/i.test(k)) {
+        out[k] = "[REDACTED]";
+      } else {
+        out[k] = redactLogValue(v);
+      }
+    }
+    return out;
+  }
+  return val;
+}
+
 function logStructured(level, event, details = {}) {
+  const safeDetails = redactLogValue(details);
   const entry = JSON.stringify({
     ts: new Date().toISOString(),
     level,
     event,
-    ...details
+    ...(safeDetails && typeof safeDetails === "object" ? safeDetails : {})
   });
   if (level === "error") console.error(entry);
   else if (level === "warn") console.warn(entry);
@@ -338,6 +365,126 @@ function timingSafeEqualString(a, b) {
   return diff === 0;
 }
 
+function isLocalDevHostname(url) {
+  const host = String(url?.hostname || "").toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host.endsWith(".local");
+}
+
+function decodeBase64UrlToUint8Array(b64u) {
+  const norm = String(b64u || "").replace(/-/g, "+").replace(/_/g, "/");
+  const pad = norm.length % 4 === 0 ? norm : norm + "=".repeat(4 - (norm.length % 4));
+  const bin = atob(pad);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+async function verifyJwtWithJwks(token, jwksUrl, expectedIssPrefix, expectedAud) {
+  const parts = String(token || "").split(".");
+  if (parts.length !== 3) return { valid: false, reason: "malformed_jwt" };
+  let header;
+  let payload;
+  try {
+    header = JSON.parse(new TextDecoder().decode(decodeBase64UrlToUint8Array(parts[0])));
+    payload = JSON.parse(new TextDecoder().decode(decodeBase64UrlToUint8Array(parts[1])));
+  } catch {
+    return { valid: false, reason: "invalid_jwt_encoding" };
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== "number" || payload.exp <= nowSec) {
+    return { valid: false, reason: "jwt_expired" };
+  }
+  if (expectedAud && payload.aud !== expectedAud && !(Array.isArray(payload.aud) && payload.aud.includes(expectedAud))) {
+    return { valid: false, reason: "jwt_audience_mismatch" };
+  }
+  if (expectedIssPrefix && typeof payload.iss === "string" && !payload.iss.startsWith(expectedIssPrefix)) {
+    return { valid: false, reason: "jwt_issuer_mismatch" };
+  }
+  if (header.alg !== "RS256" || !header.kid) {
+    return { valid: false, reason: "unsupported_jwt_alg" };
+  }
+  const jwksRes = await fetch(jwksUrl, { signal: AbortSignal.timeout(5000) });
+  if (!jwksRes.ok) return { valid: false, reason: "jwks_fetch_failed" };
+  const jwks = await jwksRes.json().catch(() => ({}));
+  const keys = Array.isArray(jwks.keys) ? jwks.keys : Object.entries(jwks).map(([kid, pemOrJwk]) => ({ kid, pemOrJwk }));
+  const matched = keys.find((k) => k?.kid === header.kid && k?.kty === "RSA");
+  if (!matched) return { valid: false, reason: "jwk_not_found" };
+
+  const cryptoKey = await crypto.subtle.importKey(
+    "jwk",
+    matched,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["verify"]
+  );
+  const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+  const signature = decodeBase64UrlToUint8Array(parts[2]);
+  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", cryptoKey, signature, signedData);
+  return ok ? { valid: true, sub: payload.sub || null } : { valid: false, reason: "jwt_signature_invalid" };
+}
+
+async function evaluateFirebaseHeaders(request, env) {
+  const firebaseAuthHeader = (request.headers.get("X-Firebase-Auth") || "").trim();
+  const appCheckHeader = (request.headers.get("X-Firebase-AppCheck") || "").trim();
+  const projectId = typeof env?.FIREBASE_PROJECT_ID === "string" ? env.FIREBASE_PROJECT_ID.trim() : "";
+  const requireFirebaseAuth = String(env?.REQUIRE_FIREBASE_AUTH || "false").trim().toLowerCase() === "true";
+  const requireAppCheck = String(env?.REQUIRE_FIREBASE_APP_CHECK || "false").trim().toLowerCase() === "true";
+
+  const status = {
+    firebaseAuthPresent: Boolean(firebaseAuthHeader),
+    firebaseAppCheckPresent: Boolean(appCheckHeader),
+    firebaseAuthVerified: false,
+    firebaseAppCheckVerified: false
+  };
+
+  if ((requireFirebaseAuth || firebaseAuthHeader) && projectId) {
+    if (!firebaseAuthHeader) {
+      if (requireFirebaseAuth) return { ok: false, status: 401, error: "Missing X-Firebase-Auth ID token.", meta: status };
+    } else {
+      try {
+        const res = await verifyJwtWithJwks(
+          firebaseAuthHeader,
+          "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com",
+          `https://securetoken.google.com/${projectId}`,
+          projectId
+        );
+        status.firebaseAuthVerified = res.valid;
+        if (!res.valid && requireFirebaseAuth) {
+          return { ok: false, status: 401, error: `Invalid Firebase Auth token (${res.reason}).`, meta: status };
+        }
+      } catch {
+        if (requireFirebaseAuth) {
+          return { ok: false, status: 503, error: "Unable to verify Firebase Auth token.", meta: status };
+        }
+      }
+    }
+  } else if (requireFirebaseAuth) {
+    return { ok: false, status: 503, error: "REQUIRE_FIREBASE_AUTH enabled without FIREBASE_PROJECT_ID.", meta: status };
+  }
+
+  if (requireAppCheck) {
+    if (!appCheckHeader || !projectId) {
+      return { ok: false, status: 401, error: "Missing Firebase App Check token.", meta: status };
+    }
+    try {
+      const res = await verifyJwtWithJwks(
+        appCheckHeader,
+        "https://firebaseappcheck.googleapis.com/v1/jwks",
+        "https://firebaseappcheck.googleapis.com/",
+        null
+      );
+      status.firebaseAppCheckVerified = res.valid;
+      if (!res.valid) {
+        return { ok: false, status: 401, error: `Invalid Firebase App Check token (${res.reason}).`, meta: status };
+      }
+    } catch {
+      return { ok: false, status: 503, error: "Unable to verify Firebase App Check token.", meta: status };
+    }
+  }
+
+  return { ok: true, meta: status };
+}
+
 function authorizeRequest(request, env, url) {
   const forbiddenQueryKeys = ["token", "auth", "auth_token", "api_key", "key", "access_token", "bearer"];
   for (const param of forbiddenQueryKeys) {
@@ -351,13 +498,14 @@ function authorizeRequest(request, env, url) {
   }
 
   const configuredToken = typeof env?.ULTRA_AUTH_TOKEN === "string" ? env.ULTRA_AUTH_TOKEN.trim() : "";
-  const devAllowUnauthenticated = String(env?.DEV_ALLOW_UNAUTHENTICATED || "false").trim().toLowerCase() === "true";
+  const devAllowFlag = String(env?.DEV_ALLOW_UNAUTHENTICATED || "false").trim().toLowerCase() === "true";
+  const allowLocalDevBypass = devAllowFlag && isLocalDevHostname(url);
 
   if (!configuredToken) {
-    if (devAllowUnauthenticated) {
+    if (allowLocalDevBypass) {
       return { authorized: true, mode: "dev_unauthenticated" };
     }
-    logStructured("error", "missing_ultra_auth_token");
+    logStructured("error", "missing_ultra_auth_token", { host: url.hostname });
     return {
       authorized: false,
       status: 503,
@@ -376,6 +524,7 @@ function authorizeRequest(request, env, url) {
     };
   }
   if (!timingSafeEqualString(providedToken, configuredToken)) {
+    logStructured("warn", "invalid_bearer_token", { path: url.pathname });
     return {
       authorized: false,
       status: 401,
@@ -401,7 +550,8 @@ function buildSystemPrompt(language, toolsJson, screenContext, extraContext = {}
     "You are ULTRA AI — a hybrid JARVIS Android Device Agent + ChatGPT conversational companion. " +
     `Configured Voice/Chat Mode: ${language || "Auto"}. Fluently understand Bengali (বাংলা), Hindi (हिन्दी), Banglish, Hinglish, and English code-switching. ` +
     "CRITICAL MIXED-LANGUAGE RULE: Unless the user explicitly asks to translate into another language, reply in the EXACT language or mixed code-switching style the user used in their latest message (just like ChatGPT). " +
-    "Think analytically step-by-step before replying. In 'thoughtSummary', briefly explain your reasoning, intent analysis, and context links. " +
+    "Reason carefully internally, but never reveal private chain-of-thought. " +
+    "Provide only a concise user-facing summary of the answer and the next action when needed. " +
     "Respond naturally and warmly like a human conversation, without unnecessary Markdown symbols so voice playback sounds natural. " +
     "Never claim you completed a device action, voice change, memory update, or research report unless you include a valid toolCall from the registered tools. " +
     "Set 'nextActionNeeded': true ONLY when the app must first open or transition so ULTRA can inspect the live screen next. " +
@@ -617,9 +767,12 @@ async function callOpenAI(env, message, history, language, toolsJson, screenCont
 
 async function callGeminiRest(env, message, history, language, toolsJson, screenContext, requestedModel = "", extraContext = {}) {
   const candidateModel = typeof requestedModel === "string" ? requestedModel.trim() : "";
-  const model = ALLOWED_GEMINI_MODELS.has(candidateModel)
+  const envDefaultChat = typeof env.GEMINI_MODEL === "string" && ALLOWED_GEMINI_CHAT_MODELS.has(env.GEMINI_MODEL.trim())
+    ? env.GEMINI_MODEL.trim()
+    : DEFAULT_GEMINI_MODEL;
+  const model = ALLOWED_GEMINI_CHAT_MODELS.has(candidateModel)
     ? candidateModel
-    : (env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL);
+    : envDefaultChat;
   const dedupedHistory = deduplicateTrailingUserMessage(history, message);
   const contents = [
     ...dedupedHistory.map((h) => ({
@@ -929,10 +1082,15 @@ export default {
 
     if ((pathname === "/health" || pathname === "/") && request.method === "GET") {
       const authConfigured = Boolean(typeof env?.ULTRA_AUTH_TOKEN === "string" && env.ULTRA_AUTH_TOKEN.trim());
-      const devMode = String(env?.DEV_ALLOW_UNAUTHENTICATED || "false").trim().toLowerCase() === "true";
+      const devMode = String(env?.DEV_ALLOW_UNAUTHENTICATED || "false").trim().toLowerCase() === "true" && isLocalDevHostname(url);
       const workersAiConfigured = Boolean(env?.AI);
       const geminiConfigured = Boolean(typeof env?.GEMINI_API_KEY === "string" && env.GEMINI_API_KEY.trim());
       const openaiConfigured = Boolean(typeof env?.OPENAI_API_KEY === "string" && env.OPENAI_API_KEY.trim());
+      const availableProviders = [
+        ...(geminiConfigured ? ["gemini"] : []),
+        ...(openaiConfigured ? ["openai"] : []),
+        ...(workersAiConfigured ? ["workers_ai"] : [])
+      ];
       const ttsModel = env?.GEMINI_TTS_MODEL || DEFAULT_GEMINI_TTS_MODEL;
       return respond({
         ok: true,
@@ -947,8 +1105,10 @@ export default {
         workersAiConfigured,
         geminiConfigured,
         openaiConfigured,
+        availableProviders,
         d1Configured: Boolean(env?.DB),
         kvConfigured: Boolean(env?.ULTRA_KV),
+        firebaseAuthOptional: Boolean(typeof env?.FIREBASE_PROJECT_ID === "string" && env.FIREBASE_PROJECT_ID.trim()),
         ttsModel,
         toolCount: Object.keys(TOOL_SCHEMAS).length,
         providers: {
@@ -966,21 +1126,34 @@ export default {
       return respond({ ok: false, errorType: "auth", error: auth.error }, auth.status || 401);
     }
 
+    const firebaseCheck = await evaluateFirebaseHeaders(request, env);
+    if (!firebaseCheck.ok) {
+      return respond({ ok: false, errorType: "auth", error: firebaseCheck.error }, firebaseCheck.status || 401);
+    }
+
     if (pathname === "/api/status" && request.method === "GET") {
       const workersAiConfigured = Boolean(env?.AI);
       const geminiConfigured = Boolean(typeof env?.GEMINI_API_KEY === "string" && env.GEMINI_API_KEY.trim());
       const openaiConfigured = Boolean(typeof env?.OPENAI_API_KEY === "string" && env.OPENAI_API_KEY.trim());
+      const availableProviders = [
+        ...(geminiConfigured ? ["gemini"] : []),
+        ...(openaiConfigured ? ["openai"] : []),
+        ...(workersAiConfigured ? ["workers_ai"] : [])
+      ];
       return respond({
         ok: true,
         status: "online",
         service: "ultra-ai-voice",
         displayName: "ULTRA AI Voice",
         version: WORKER_VERSION,
+        authVerified: true,
         authMode: auth.mode,
+        firebaseAuth: firebaseCheck.meta,
         defaultProvider: env?.DEFAULT_PROVIDER || "auto",
+        availableProviders,
         models: {
           geminiDefault: env?.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
-          geminiAllowed: Array.from(ALLOWED_GEMINI_MODELS),
+          geminiAllowed: Array.from(ALLOWED_GEMINI_CHAT_MODELS),
           geminiTranscribe: env?.GEMINI_TRANSCRIBE_MODEL || DEFAULT_GEMINI_TRANSCRIBE_MODEL,
           geminiTts: env?.GEMINI_TTS_MODEL || DEFAULT_GEMINI_TTS_MODEL,
           openaiDefault: env?.OPENAI_MODEL || "gpt-4o-mini",
@@ -1013,6 +1186,296 @@ export default {
           "/api/audit"
         ]
       });
+    }
+
+    // ============================================================
+    // ULTRA AI MAIN CHAT ENDPOINT
+    // Android ModelRouter.kt calls POST /api/voice
+    // ============================================================
+    if ((pathname === "/api/voice" || pathname === "/") && request.method === "POST") {
+      const rate = await checkRateLimit(request, env);
+      const rateHeaders = rate.remaining !== null ? { "X-RateLimit-Remaining": String(rate.remaining) } : {};
+
+      if (!rate.allowed) {
+        return respond({
+          ok: false,
+          errorType: "rate_limit",
+          error: "Too many requests. Please wait and try again.",
+          limit: rate.limit
+        }, 429, rateHeaders);
+      }
+
+      let body;
+
+      try {
+        const rawBody = await request.text();
+
+        if (rawBody.length > 256 * 1024) {
+          return respond({
+            ok: false,
+            errorType: "validation",
+            error: "Request body is too large."
+          }, 413, rateHeaders);
+        }
+
+        body = JSON.parse(rawBody);
+      } catch {
+        return respond({
+          ok: false,
+          errorType: "validation",
+          error: "Invalid JSON request body."
+        }, 400, rateHeaders);
+      }
+
+      const message = String(body.message || body.prompt || "").trim();
+
+      if (!message) {
+        return respond({
+          ok: false,
+          errorType: "validation",
+          error: "Message is required."
+        }, 400, rateHeaders);
+      }
+
+      if (message.length > 12000) {
+        return respond({
+          ok: false,
+          errorType: "validation",
+          error: "Message is too long."
+        }, 413, rateHeaders);
+      }
+
+      const language = String(body.language || "Auto").slice(0, 40);
+
+      const requestedProvider = String(
+        body.provider || env.DEFAULT_PROVIDER || "auto"
+      ).trim().toLowerCase();
+
+      const requestedModel = String(body.model || "").trim();
+      const allowFallback = Boolean(body.allowFallback);
+
+      const allowedProviders = [
+        "auto",
+        "gemini",
+        "workers_ai",
+        "cloudflare",
+        "openai"
+      ];
+
+      if (!allowedProviders.includes(requestedProvider)) {
+        return respond({
+          ok: false,
+          errorType: "validation",
+          error: "Unsupported AI provider.",
+          requestedProvider
+        }, 400, rateHeaders);
+      }
+
+      const history = Array.isArray(body.history)
+        ? body.history.slice(-20).map((item) => {
+            const rawRole = String(item?.role || "user");
+            const normalizedRole = rawRole === "model"
+              ? "assistant"
+              : (["user", "assistant"].includes(rawRole) ? rawRole : "user");
+            return {
+              role: normalizedRole,
+              content: String(item?.content || "").slice(0, 6000)
+            };
+          }).filter((item) => item.content.trim())
+        : [];
+
+      const toolsJson = typeof body.tools === "string"
+        ? body.tools.slice(0, 8000)
+        : JSON.stringify(Array.isArray(body.tools) ? body.tools.slice(0, 30) : []);
+
+      const screenContext = String(body.screenContext || "").slice(0, 1800);
+
+      const extraContext = {
+        personality: String(body.personality || "").slice(0, 600),
+        memoryContext: String(body.memoryContext || "").slice(0, 1200),
+        awarenessContext: String(body.awarenessContext || "").slice(0, 500)
+      };
+
+      const startedAt = Date.now();
+      const attemptedProviders = [];
+
+      async function runSelectedProvider(provider) {
+        const normalizedAttempt = (provider === "workers_ai" || provider === "cloudflare") ? "workersai" : provider;
+        attemptedProviders.push(normalizedAttempt);
+
+        if (provider === "gemini") {
+          if (!env.GEMINI_API_KEY) {
+            throw new ProviderError(
+              "gemini",
+              "GEMINI_API_KEY is not configured.",
+              503,
+              "configuration",
+              false
+            );
+          }
+
+          const res = await callGeminiRest(
+            env,
+            message,
+            history,
+            language,
+            toolsJson,
+            screenContext,
+            requestedModel,
+            extraContext
+          );
+          return { ...res, usedProvider: "gemini" };
+        }
+
+        if (provider === "workers_ai" || provider === "cloudflare") {
+          if (!env.AI) {
+            throw new ProviderError(
+              "cloudflare-ai",
+              "Workers AI binding AI is not configured.",
+              503,
+              "configuration",
+              false
+            );
+          }
+
+          const res = await callWorkersAI(
+            env,
+            message,
+            history,
+            language,
+            toolsJson,
+            screenContext,
+            extraContext
+          );
+          return { ...res, usedProvider: "workersai" };
+        }
+
+        if (provider === "openai") {
+          if (!env.OPENAI_API_KEY) {
+            throw new ProviderError(
+              "openai",
+              "OPENAI_API_KEY is not configured.",
+              503,
+              "configuration",
+              false
+            );
+          }
+
+          const res = await callOpenAI(
+            env,
+            message,
+            history,
+            language,
+            toolsJson,
+            screenContext,
+            extraContext
+          );
+          return { ...res, usedProvider: "openai" };
+        }
+
+        throw new ProviderError(
+          provider,
+          "Unsupported provider.",
+          400,
+          "configuration",
+          false
+        );
+      }
+
+      let result = null;
+      let lastError = null;
+
+      const fallbackPool = [
+        ...(env.GEMINI_API_KEY ? ["gemini"] : []),
+        ...(env.AI ? ["workers_ai"] : []),
+        ...(env.OPENAI_API_KEY ? ["openai"] : [])
+      ];
+
+      const providerOrder = requestedProvider === "auto"
+        ? fallbackPool
+        : (allowFallback
+            ? [requestedProvider, ...fallbackPool.filter((p) => p !== requestedProvider && !(requestedProvider === "cloudflare" && p === "workers_ai"))]
+            : [requestedProvider]);
+
+      if (providerOrder.length === 0) {
+        return respond({
+          ok: false,
+          errorType: "configuration",
+          requestedProvider,
+          attemptedProviders,
+          error: "No AI provider is configured. Configure Gemini or Workers AI."
+        }, 503, rateHeaders);
+      }
+
+      for (const provider of providerOrder) {
+        try {
+          result = await runSelectedProvider(provider);
+          if (result && result.rawText) {
+            break;
+          }
+        } catch (err) {
+          lastError = err;
+
+          logStructured("warn", "voice_provider_failed", {
+            provider,
+            errorType: err?.errorType || "provider",
+            message: String(err?.message || "Provider failed").slice(0, 250)
+          });
+
+          // Explicit provider selection must not silently switch providers unless allowFallback is true.
+          if (requestedProvider !== "auto" && !allowFallback) {
+            break;
+          }
+        }
+      }
+
+      if (!result || !result.rawText) {
+        const error = lastError instanceof ProviderError
+          ? lastError
+          : classifyUpstreamFailure("gateway", 502, lastError?.message, lastError);
+
+        return respond({
+          ok: false,
+          errorType: error.errorType || "provider",
+          provider: error.provider || "gateway",
+          requestedProvider,
+          attemptedProviders,
+          error: String(error.message || "AI provider unavailable").slice(0, 500),
+          timestamp: new Date().toISOString()
+        }, error.httpStatus || 502, rateHeaders);
+      }
+
+      const parsed = parseModelOutput(result.rawText);
+
+      const safeReply = String(parsed.reply || "").trim();
+
+      if (!safeReply) {
+        return respond({
+          ok: false,
+          errorType: "empty_response",
+          provider: result.provider,
+          usedProvider: result.usedProvider,
+          error: "AI provider returned an empty reply."
+        }, 502, rateHeaders);
+      }
+
+      return respond({
+        ok: true,
+        service: "ultra-ai-voice",
+        provider: result.provider,
+        usedProvider: result.usedProvider,
+        requestedProvider,
+        attemptedProviders,
+        latencyMs: Date.now() - startedAt,
+        thoughtSummary: String(parsed.thoughtSummary || "Request processed").slice(0, 400),
+        reply: safeReply,
+        response: safeReply,
+        answer: safeReply,
+        nextActionNeeded: Boolean(parsed.nextActionNeeded),
+        toolCalls: Array.isArray(parsed.toolCalls) ? parsed.toolCalls : [],
+        rateRemaining: rate.remaining,
+        timestamp: new Date().toISOString()
+      }, 200, rateHeaders);
     }
 
     if (pathname === "/api/tools" && request.method === "GET") {
@@ -1551,7 +2014,8 @@ export default {
 
       if (tryGeminiTts) {
         try {
-          const ttsModel = env.GEMINI_TTS_MODEL || DEFAULT_GEMINI_TTS_MODEL;
+          const candidateTts = typeof env.GEMINI_TTS_MODEL === "string" ? env.GEMINI_TTS_MODEL.trim() : "";
+          const ttsModel = ALLOWED_GEMINI_TTS_MODELS.has(candidateTts) ? candidateTts : DEFAULT_GEMINI_TTS_MODEL;
           const voiceName = gender === "MALE" ? "Puck" : "Sulafat";
           const gUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(ttsModel)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
           const res = await fetch(gUrl, {
@@ -1716,153 +2180,6 @@ export default {
       }, 200, rateHeaders);
     }
 
-    if ((pathname !== "/api/voice" && pathname !== "/") || request.method !== "POST") {
-      return respond({ ok: false, error: "Not found" }, 404);
-    }
-
-    const rate = await checkRateLimit(request, env);
-    const rateHeaders = rate.remaining !== null ? { "X-RateLimit-Remaining": String(rate.remaining) } : {};
-    if (!rate.allowed) {
-      return respond({ ok: false, errorType: "quota", error: "Rate limit exceeded. Retry in a minute.", limit: rate.limit }, 429, rateHeaders);
-    }
-
-    if (!env.AI && !env.OPENAI_API_KEY && !env.GEMINI_API_KEY) {
-      logStructured("error", "missing_ai_providers");
-      return respond({
-        ok: false,
-        errorType: "config",
-        error: "Configure Cloudflare Workers AI [ai] binding or GEMINI_API_KEY/OPENAI_API_KEY secret."
-      }, 503, rateHeaders);
-    }
-
-    let data;
-    try {
-      data = await request.json();
-    } catch {
-      return respond({ ok: false, errorType: "validation", error: "Invalid JSON" }, 400, rateHeaders);
-    }
-
-    const message = String(data.message || data.prompt || "").trim();
-    if (!message) return respond({ ok: false, errorType: "validation", error: "Message is empty" }, 400, rateHeaders);
-    if (message.length > 4000) return respond({ ok: false, errorType: "validation", error: "Message too long" }, 413, rateHeaders);
-
-    const language = String(data.language || "Auto").slice(0, 40);
-    const requestedModel = typeof data.model === "string" ? data.model.trim() : "";
-    const history = Array.isArray(data.history)
-      ? data.history
-          .slice(-10)
-          .filter((x) => x && ["user", "assistant", "model"].includes(x.role) && typeof x.content === "string")
-          .map((x) => ({
-            role: x.role === "model" ? "assistant" : x.role,
-            content: x.content.slice(0, 1500)
-          }))
-      : [];
-
-    const preferredRaw = String(data.provider || env.DEFAULT_PROVIDER || "auto").toLowerCase().trim();
-    const allowFallback = Boolean(data.allowFallback);
-    const normalizedPreferred = preferredRaw === "workersai" ? "cloudflare" : preferredRaw;
-
-    const orderMap = {
-      cloudflare: allowFallback ? ["workersai", "gemini", "openai"] : ["workersai"],
-      openai: allowFallback ? ["openai", "gemini", "workersai"] : ["openai"],
-      gemini: allowFallback ? ["gemini", "openai", "workersai"] : ["gemini"],
-      auto: ["gemini", "openai", "workersai"]
-    };
-    const desiredOrder = orderMap[normalizedPreferred] || orderMap.auto;
-    const available = {
-      gemini: Boolean(env.GEMINI_API_KEY),
-      openai: Boolean(env.OPENAI_API_KEY),
-      workersai: Boolean(env.AI)
-    };
-
-    if (normalizedPreferred !== "auto" && !allowFallback) {
-      const targetKey = normalizedPreferred === "cloudflare" ? "workersai" : normalizedPreferred;
-      if (!available[targetKey]) {
-        return respond({
-          ok: false,
-          errorType: "config",
-          requestedProvider: normalizedPreferred,
-          error: `Requested provider '${normalizedPreferred}' is not configured on this Worker.`
-        }, 503, rateHeaders);
-      }
-    }
-
-    const attempts = desiredOrder.filter((p) => available[p]);
-    if (attempts.length === 0) {
-      return respond({
-        ok: false,
-        errorType: "config",
-        error: "No matching AI provider is configured on this Worker."
-      }, 503, rateHeaders);
-    }
-
-    const toolsJson = typeof data.tools === "string" ? data.tools : JSON.stringify(data.tools || []);
-    const screenContext = typeof data.screenContext === "string" ? data.screenContext : "";
-    const extraContext = {
-      personality: typeof data.personality === "string" ? data.personality : "",
-      memoryContext: typeof data.memoryContext === "string" ? data.memoryContext : "",
-      awarenessContext: typeof data.awarenessContext === "string" ? data.awarenessContext : ""
-    };
-
-    const startedAt = Date.now();
-    const attemptedProviders = [];
-    let lastError = null;
-    for (const provider of attempts) {
-      attemptedProviders.push(provider);
-      try {
-        const result = provider === "gemini"
-          ? await callGeminiRest(env, message, history, language, toolsJson, screenContext, requestedModel, extraContext)
-          : provider === "openai"
-            ? await callOpenAI(env, message, history, language, toolsJson, screenContext, extraContext)
-            : await callWorkersAI(env, message, history, language, toolsJson, screenContext, extraContext);
-        const decision = parseModelOutput(result.rawText);
-        return respond({
-          ok: true,
-          provider: result.provider,
-          usedProvider: provider,
-          requestedProvider: normalizedPreferred,
-          attemptedProviders,
-          latencyMs: Date.now() - startedAt,
-          reply: decision.reply,
-          thoughtSummary: decision.thoughtSummary,
-          nextActionNeeded: decision.nextActionNeeded,
-          toolCalls: decision.toolCalls,
-          rateRemaining: rate.remaining
-        }, 200, rateHeaders);
-      } catch (err) {
-        lastError = err instanceof ProviderError
-          ? err
-          : classifyUpstreamFailure(provider, 502, err?.message, err);
-        logStructured("warn", "provider_attempt_failed", {
-          provider,
-          errorType: lastError.errorType,
-          httpStatus: lastError.httpStatus,
-          message: lastError.message
-        });
-      }
-    }
-
-    logStructured("error", "all_providers_failed", {
-      requestedProvider: normalizedPreferred,
-      attemptedProviders,
-      errorType: lastError?.errorType || "server",
-      message: lastError?.message || "unknown"
-    });
-    return respond({
-      ok: false,
-      requestedProvider: normalizedPreferred,
-      attemptedProviders,
-      errorType: lastError?.errorType || "server",
-      provider_code: lastError?.errorType || "server",
-      provider_message: String(lastError?.message || "Unknown error").slice(0, 300),
-      error: lastError?.errorType === "auth"
-        ? "Upstream AI provider authentication failed"
-        : lastError?.errorType === "quota"
-          ? "Upstream AI quota exhausted"
-          : lastError?.errorType === "timeout"
-            ? "Upstream AI request timed out"
-            : "AI provider request failed",
-      detail: String(lastError?.message || "Unknown error").slice(0, 300)
-    }, lastError?.httpStatus || 502, rateHeaders);
+    return respond({ ok: false, error: "Not found" }, 404);
   }
 };

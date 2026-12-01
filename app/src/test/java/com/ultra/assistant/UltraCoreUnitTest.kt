@@ -397,4 +397,25 @@ class UltraCoreUnitTest {
         assertEquals("openai", com.ultra.assistant.data.AiProviderMode.OPENAI.workerProviderKey)
         assertEquals("cloudflare", com.ultra.assistant.data.AiProviderMode.CLOUDFLARE_WORKER.workerProviderKey)
     }
+
+    @Test
+    fun `worker auth token sanitizer strips Bearer prefix rejects placeholder and resolves override`() {
+        assertEquals("", com.ultra.assistant.data.UltraSettings.sanitizeWorkerAuthToken(""))
+        assertEquals("", com.ultra.assistant.data.UltraSettings.sanitizeWorkerAuthToken("   "))
+        assertEquals("", com.ultra.assistant.data.UltraSettings.sanitizeWorkerAuthToken("ULTRA_AUTH_TOKEN_NOT_SET"))
+        assertEquals("", com.ultra.assistant.data.UltraSettings.sanitizeWorkerAuthToken("Bearer ULTRA_AUTH_TOKEN_NOT_SET"))
+        assertEquals("my-secret-abc", com.ultra.assistant.data.UltraSettings.sanitizeWorkerAuthToken("  Bearer my-secret-abc  "))
+        assertEquals("my-secret-abc", com.ultra.assistant.data.UltraSettings.resolveWorkerAuthToken("Bearer my-secret-abc"))
+        assertTrue(com.ultra.assistant.data.UltraSettings.hasWorkerAuthToken("my-secret-abc"))
+    }
+
+    @Test
+    fun `sensitive error scrubber redacts bearer tokens and API keys`() {
+        val redacted = com.ultra.assistant.brain.ModelRouter.scrubSensitiveErrorText(
+            "Auth failed for Bearer superSecretToken12345 and key AIzaSyAbcDef1234567890"
+        )
+        assertFalse(redacted.contains("superSecretToken12345"))
+        assertFalse(redacted.contains("AIzaSyAbcDef1234567890"))
+        assertTrue(redacted.contains("[REDACTED]"))
+    }
 }

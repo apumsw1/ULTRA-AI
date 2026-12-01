@@ -149,6 +149,9 @@ class ResearchEngine(
         try {
             val endpoint = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/api/research")
             val effectiveToken = UltraSettings.resolveWorkerAuthToken(authToken)
+            if (effectiveToken.isBlank()) {
+                return@withContext Result.failure(IllegalStateException(com.ultra.assistant.brain.ModelRouter.MISSING_WORKER_TOKEN_MSG))
+            }
             val bodyJson = JSONObject().apply {
                 put("query", query)
                 put("mode", mode.name)
@@ -157,19 +160,19 @@ class ResearchEngine(
             val reqBuilder = Request.Builder()
                 .url(endpoint)
                 .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            if (effectiveToken.isNotBlank()) {
-                reqBuilder.header("Authorization", "Bearer $effectiveToken")
-            }
+            com.ultra.assistant.brain.ModelRouter.attachWorkerHeaders(reqBuilder, effectiveToken)
             httpClient.newCall(reqBuilder.build()).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
-                        ?.takeIf { it.isNotBlank() } ?: "Worker HTTP ${response.statusCodeOrCode(response.code)}"
+                    val msg = com.ultra.assistant.brain.ModelRouter.parseWorkerHttpError(response.code, raw)
                     return@withContext Result.failure(IllegalStateException(msg))
                 }
                 val json = JSONObject(raw)
                 if (!json.optBoolean("ok", true)) {
-                    return@withContext Result.failure(IllegalStateException(json.optString("error", "Research failed")))
+                    val cleanErr = com.ultra.assistant.brain.ModelRouter.scrubSensitiveErrorText(
+                        json.optString("error", "Research failed")
+                    )
+                    return@withContext Result.failure(IllegalStateException(cleanErr))
                 }
                 val citationsArr = json.optJSONArray("citations") ?: JSONArray()
                 val citations = mutableListOf<ResearchCitation>()
@@ -309,6 +312,4 @@ Mode guidance: ${mode.description}.
             createdAtMillis = createdAtMillis
         )
     }
-
-    private fun okhttp3.Response.statusCodeOrCode(code: Int): Int = code
 }

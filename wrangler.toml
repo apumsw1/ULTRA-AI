@@ -38,3 +38,9 @@ binding = "AI"
 #   npx wrangler secret put ULTRA_AUTH_TOKEN
 #   npx wrangler secret put GEMINI_API_KEY
 #   npx wrangler secret put OPENAI_API_KEY
+#
+# Optional progressive Firebase JWT/App Check verification (non-breaking; disabled by default):
+#   FIREBASE_PROJECT_ID = "<firebase-project-id>"
+#   REQUIRE_FIREBASE_AUTH = "false"
+#   REQUIRE_FIREBASE_APP_CHECK = "false"
+

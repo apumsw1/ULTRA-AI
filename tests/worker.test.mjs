@@ -150,11 +150,11 @@ function buildSampleWavBytes(pcmPayloadBytes = 32, sampleRate = 24000) {
   return btoa(String.fromCharCode(...bytes));
 }
 
-test("GET / and GET /health report version 3.1.0, service metadata, and provider status", async () => {
+test("GET / and GET /health report version 3.2.0, availableProviders, zero secrets, and provider status", async () => {
   const env = makeBaseEnv({
     AI: { run: async () => ({ response: "{}" }) },
-    GEMINI_API_KEY: "gem-test",
-    OPENAI_API_KEY: "oai-test"
+    GEMINI_API_KEY: "gem-test-secret",
+    OPENAI_API_KEY: "oai-test-secret"
   });
 
   const rootRes = await worker.fetch(new Request("https://ultra-ai-voice.ultraloader.workers.dev/"), env);
@@ -162,18 +162,23 @@ test("GET / and GET /health report version 3.1.0, service metadata, and provider
   const rootJson = await rootRes.json();
   assert.equal(rootJson.ok, true);
   assert.equal(rootJson.service, "ultra-ai-voice");
-  assert.equal(rootJson.version, "3.1.0");
+  assert.equal(rootJson.version, "3.2.0");
   assert.equal(rootJson.ttsModel, "gemini-3.8-flash-tts");
   assert.equal(rootJson.toolCount, 24);
   assert.equal(rootJson.workersAiConfigured, true);
   assert.equal(rootJson.geminiConfigured, true);
   assert.equal(rootJson.openaiConfigured, true);
+  assert.deepEqual(rootJson.availableProviders, ["gemini", "openai", "workers_ai"]);
 
   const healthRes = await worker.fetch(new Request("https://ultra-ai-voice.ultraloader.workers.dev/health"), env);
   assert.equal(healthRes.status, 200);
-  const healthJson = await healthRes.json();
+  const healthRaw = await healthRes.text();
+  const healthJson = JSON.parse(healthRaw);
   assert.equal(healthJson.status, "online");
   assert.equal(healthJson.authConfigured, true);
+  assert.ok(!healthRaw.includes("test-secret-token-123"));
+  assert.ok(!healthRaw.includes("gem-test-secret"));
+  assert.ok(!healthRaw.includes("oai-test-secret"));
 });
 
 test("OPTIONS CORS preflight succeeds and rejects query-param auth tokens", async () => {
@@ -208,12 +213,89 @@ test("GET /api/status returns authenticated capability matrix", async () => {
   );
   assert.equal(res.status, 200);
   const json = await res.json();
+  assert.equal(json.authVerified, true);
+  assert.equal(json.authMode, "bearer");
+  assert.deepEqual(json.availableProviders, ["gemini"]);
   assert.equal(json.models.geminiTts, "gemini-3.8-flash-tts");
   assert.equal(json.bindings.d1Database, true);
   assert.ok(json.endpoints.includes("/api/memory"));
   assert.ok(json.endpoints.includes("/api/awareness"));
   assert.ok(json.endpoints.includes("/api/automation"));
   assert.ok(json.endpoints.includes("/api/execute"));
+});
+
+test("Authentication matrix enforces 200 valid, 401 missing/invalid, and 503 missing ULTRA_AUTH_TOKEN on production", async () => {
+  const prodEnv = makeBaseEnv({
+    AI: { run: async () => ({ response: '{"reply":"Authorized"}' }) }
+  });
+
+  // 1. Missing Bearer token -> 401
+  const missingTokenRes = await worker.fetch(
+    new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "Hello" })
+    }),
+    prodEnv
+  );
+  assert.equal(missingTokenRes.status, 401);
+  const missingJson = await missingTokenRes.json();
+  assert.equal(missingJson.errorType, "auth");
+
+  // 2. Invalid Bearer token -> 401
+  const wrongTokenRes = await worker.fetch(
+    new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer wrong-token-999",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ message: "Hello" })
+    }),
+    prodEnv
+  );
+  assert.equal(wrongTokenRes.status, 401);
+  const wrongJson = await wrongTokenRes.json();
+  assert.equal(wrongJson.errorType, "auth");
+  assert.ok(wrongJson.error.includes("Invalid Bearer"));
+
+  // 3. Missing Worker ULTRA_AUTH_TOKEN secret -> 503 even if DEV_ALLOW_UNAUTHENTICATED=true on workers.dev
+  const noSecretProdEnv = makeBaseEnv({
+    ULTRA_AUTH_TOKEN: "",
+    DEV_ALLOW_UNAUTHENTICATED: "true"
+  });
+  const missingSecretRes = await worker.fetch(
+    new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/status"),
+    noSecretProdEnv
+  );
+  assert.equal(missingSecretRes.status, 503);
+  const missingSecretJson = await missingSecretRes.json();
+  assert.equal(missingSecretJson.errorType, "auth");
+
+  // 4. Localhost dev bypass works ONLY on localhost when DEV_ALLOW_UNAUTHENTICATED=true
+  const localDevRes = await worker.fetch(
+    new Request("http://localhost:8787/api/status"),
+    noSecretProdEnv
+  );
+  assert.equal(localDevRes.status, 200);
+  const localDevJson = await localDevRes.json();
+  assert.equal(localDevJson.authMode, "dev_unauthenticated");
+
+  // 5. Valid Bearer token -> 200
+  const validRes = await worker.fetch(
+    new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-secret-token-123",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ provider: "cloudflare", message: "Hello" })
+    }),
+    prodEnv
+  );
+  assert.equal(validRes.status, 200);
+  const validJson = await validRes.json();
+  assert.equal(validJson.ok, true);
 });
 
 test("POST /api/voice honors explicit provider, deduplicates trailing history, and classifies upstream auth/quota errors", async () => {
@@ -484,4 +566,148 @@ test("POST /api/memory, /api/awareness, /api/automation, and /api/execute enforc
   assert.equal(lowRiskOk.status, 200);
   const execJson = await lowRiskOk.json();
   assert.equal(execJson.validated, true);
+});
+
+test("POST /api/voice covers Gemini 200 OK, auto fallback, empty message 400, missing AI 503, 504 timeout, tools shapes, and TTS model guard", async () => {
+  const realFetch = globalThis.fetch;
+  try {
+    let requestedGeminiUrls = [];
+
+    // 1. Gemini provider selection (200 OK) + tools array + TTS-as-chat model guard
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      requestedGeminiUrls.push(u);
+      if (u.includes("generativelanguage.googleapis.com")) {
+        return new Response(
+          JSON.stringify({
+            candidates: [{
+              content: {
+                parts: [{
+                  text: JSON.stringify({
+                    thoughtSummary: "Concise user-facing summary",
+                    reply: "Gemini online reply!",
+                    nextActionNeeded: false,
+                    toolCalls: []
+                  })
+                }]
+              }
+            }]
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const gemEnv = makeBaseEnv({
+      GEMINI_API_KEY: "gem-valid-key",
+      AI: { run: async () => ({ response: '{"reply":"Workers AI fallback reply"}' }) }
+    });
+
+    const gemOkRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token-123",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          provider: "gemini",
+          model: "gemini-3.8-flash-tts",
+          message: "Explain quantum computing briefly",
+          tools: [{ toolId: "open_app" }]
+        })
+      }),
+      gemEnv
+    );
+    assert.equal(gemOkRes.status, 200);
+    const gemOkJson = await gemOkRes.json();
+    assert.equal(gemOkJson.ok, true);
+    assert.equal(gemOkJson.usedProvider, "gemini");
+    assert.equal(gemOkJson.reply, "Gemini online reply!");
+    assert.ok(requestedGeminiUrls[0].includes("/models/gemini-3.8-flash:generateContent"));
+    assert.ok(!requestedGeminiUrls[0].includes("gemini-3.8-flash-tts"));
+
+    // 2. Auto provider fallback (Gemini 502 -> Workers AI 200 OK) + string tools payload
+    globalThis.fetch = async () => new Response(
+      JSON.stringify({ error: { message: "Temporary Gemini outage" } }),
+      { status: 502, headers: { "Content-Type": "application/json" } }
+    );
+    const autoFallbackRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token-123",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          provider: "auto",
+          message: "Hello fallback",
+          tools: "[]"
+        })
+      }),
+      gemEnv
+    );
+    assert.equal(autoFallbackRes.status, 200);
+    const autoJson = await autoFallbackRes.json();
+    assert.equal(autoJson.usedProvider, "workersai");
+    assert.deepEqual(autoJson.attemptedProviders, ["gemini", "workersai"]);
+    assert.equal(autoJson.reply, "Workers AI fallback reply");
+
+    // 3. Empty message -> 400 validation error
+    const emptyMsgRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token-123",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ message: "   " })
+      }),
+      gemEnv
+    );
+    assert.equal(emptyMsgRes.status, 400);
+    const emptyMsgJson = await emptyMsgRes.json();
+    assert.equal(emptyMsgJson.errorType, "validation");
+
+    // 4. Missing AI provider configuration -> 503 configuration error
+    const noAiEnv = makeBaseEnv();
+    const noAiRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token-123",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ provider: "auto", message: "Anyone home?" })
+      }),
+      noAiEnv
+    );
+    assert.equal(noAiRes.status, 503);
+    const noAiJson = await noAiRes.json();
+    assert.equal(noAiJson.errorType, "configuration");
+
+    // 5. Upstream provider timeout -> 504 timeout error
+    globalThis.fetch = async () => {
+      const err = new Error("The operation was aborted due to timeout");
+      err.name = "TimeoutError";
+      throw err;
+    };
+    const timeoutRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token-123",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ provider: "gemini", message: "Trigger timeout" })
+      }),
+      makeBaseEnv({ GEMINI_API_KEY: "gem-valid-key" })
+    );
+    assert.equal(timeoutRes.status, 504);
+    const timeoutJson = await timeoutRes.json();
+    assert.equal(timeoutJson.errorType, "timeout");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

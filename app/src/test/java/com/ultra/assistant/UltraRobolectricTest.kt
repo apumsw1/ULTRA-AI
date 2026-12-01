@@ -482,6 +482,75 @@ class UltraRobolectricTest {
         val emptyRes = com.ultra.assistant.brain.ModelRouter.parseWorkerAgentResponse("   ")
         assertTrue(emptyRes.isFailure)
     }
+
+    @Test
+    fun `protected worker routes refuse blank auth token and security audit tracks token state`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val settingsRepo = UltraRuntime.settingsRepository(context)
+        val agent = UltraRuntime.agentManager(context)
+        val isolatedRouter = com.ultra.assistant.brain.ModelRouter(settingsRepo, networkMonitor = null)
+
+        settingsRepo.updateSettings {
+            it.copy(
+                operatingMode = com.ultra.assistant.data.AiOperatingMode.ONLINE,
+                aiProviderMode = com.ultra.assistant.data.AiProviderMode.CLOUDFLARE_WORKER,
+                workerAuthToken = ""
+            )
+        }
+        agent.securityManager.refreshAudit()
+        val expectedConfigured = com.ultra.assistant.data.UltraSettings.isBuildTimeTokenConfigured()
+        assertEquals(expectedConfigured, agent.securityManager.auditState.value.bearerTokenConfigured)
+
+        if (!expectedConfigured) {
+            val res = isolatedRouter.reasonAndPlan(
+                userMessage = "Hello",
+                history = emptyList(),
+                memoryContext = "None",
+                toolCatalogJson = "[]",
+                screenContext = "",
+                languageLabel = "Auto"
+            )
+            assertTrue(res.isFailure)
+            assertTrue(res.exceptionOrNull()?.message?.contains("authentication token is missing", ignoreCase = true) == true)
+            assertFalse(isolatedRouter.workerHealthSnapshotFlow.value.authVerified)
+
+            val ttsRes = isolatedRouter.synthesizeNaturalSpeech(
+                text = "Hello",
+                voiceGender = com.ultra.assistant.data.VoiceGender.FEMALE
+            )
+            assertTrue(ttsRes.isFailure)
+            assertTrue(ttsRes.exceptionOrNull()?.message?.contains("authentication token is missing", ignoreCase = true) == true)
+        }
+
+        settingsRepo.updateSettings { it.copy(workerAuthToken = "Bearer test-token-xyz") }
+        val updatedSettings = settingsRepo.settingsFlow.firstOrNullCompat()
+        assertEquals("test-token-xyz", updatedSettings?.workerAuthToken)
+        agent.securityManager.refreshAudit()
+        assertTrue(agent.securityManager.auditState.value.bearerTokenConfigured)
+    }
+
+    @Test
+    fun `worker http error parser distinguishes 401 403 503 and redacts sensitive tokens`() {
+        val err401 = com.ultra.assistant.brain.ModelRouter.parseWorkerHttpError(
+            401,
+            """{"ok":false,"error":"Invalid Bearer authentication token."}"""
+        )
+        assertTrue(err401.contains("401"))
+        assertTrue(err401.contains("Invalid Bearer"))
+
+        val err403 = com.ultra.assistant.brain.ModelRouter.parseWorkerHttpError(
+            403,
+            """{"ok":false,"error":"Access forbidden"}"""
+        )
+        assertTrue(err403.contains("403"))
+
+        val err503 = com.ultra.assistant.brain.ModelRouter.parseWorkerHttpError(
+            503,
+            """{"ok":false,"error":"missing ULTRA_AUTH_TOKEN secret"}"""
+        )
+        assertTrue(err503.contains("503"))
+        assertTrue(err503.contains("missing ULTRA_AUTH_TOKEN"))
+    }
 }
 
 private suspend fun <T> kotlinx.coroutines.flow.Flow<T>.firstOrNullCompat(): T? {

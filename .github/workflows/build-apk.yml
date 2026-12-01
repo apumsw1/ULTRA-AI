@@ -58,6 +58,28 @@ jobs:
             echo "GOOGLE_SERVICES_JSON secret not set; continuing with MissingGoogleServicesStrategy.WARN"
           fi
 
+      - name: Inject ULTRA AI Worker Authentication
+        env:
+          ULTRA_AUTH_TOKEN: ${{ secrets.ULTRA_AUTH_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${ULTRA_AUTH_TOKEN:-}" ]]; then
+            echo "::error::GitHub Secret ULTRA_AUTH_TOKEN is missing."
+            exit 1
+          fi
+
+          umask 077
+          printf 'ULTRA_AUTH_TOKEN=%s\n' "$ULTRA_AUTH_TOKEN" > .env
+
+          if [[ ! -s .env ]]; then
+            echo "::error::.env was not created."
+            exit 1
+          fi
+
+          echo "ULTRA AI authentication configuration injected."
+
       - name: Cache Robolectric Android 16 SDK Jar
         id: cache-robolectric
         uses: actions/cache@v4
@@ -134,3 +156,8 @@ jobs:
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Clean up temporary secret files
+        if: always()
+        run: rm -f .env my-upload-key.jks app/google-services.json
+

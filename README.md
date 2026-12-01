@@ -24,14 +24,14 @@ ULTRA AI is an integrated, tool-using Android AI agent built with Kotlin and Jet
 - **Dual-Tier Encrypted Memory & Privacy (`com.ultra.assistant.memory`)**:
   - Ephemeral RAM session store + Room v4 FTS4 & 64-dim cosine semantic search database (`MemorySemanticIndex`) with `MemoryCrypto` (Android Keystore AES-256-GCM), `PrivacyGuard` (blocks OTPs/passwords/tokens/private SMS & notifications), TTL expiration, and sanitized JSON backup export (`MemoryManager.exportMemoriesJson()`).
 
-## Cloudflare Workers (`ultra-ai-voice`) Setup & API (`v3.1.0`)
+## Cloudflare Workers (`ultra-ai-voice`) Setup & API (`v3.2.0`)
 
 - **Official Worker Base URL**: `https://ultra-ai-voice.ultraloader.workers.dev/`
 - **GitHub Source Connection**: Connect Cloudflare Workers Builds strictly to **`apumsw1/ULTRA-AI`** (`main` branch), never the legacy `ULTRA-AI-Assistant` repo.
 - **Public Health Endpoints**:
-  - `GET /` & `GET /health` — Safe service status, version (`3.1.0`), active Gemini TTS model (`gemini-3.8-flash-tts`), tool count (`24`), and boolean readiness flags (`authConfigured`, `workersAiConfigured`, `geminiConfigured`, `openaiConfigured`, `d1Configured`, `kvConfigured`) with zero secret exposure.
+  - `GET /` & `GET /health` — Safe service status, version (`3.2.0`), active Gemini TTS model (`gemini-3.8-flash-tts`), tool count (`24`), `availableProviders`, and boolean readiness flags (`authConfigured`, `workersAiConfigured`, `geminiConfigured`, `openaiConfigured`, `d1Configured`, `kvConfigured`) with zero secret exposure.
 - **Authenticated Endpoints** (`Authorization: Bearer <ULTRA_AUTH_TOKEN>`):
-  - `GET /api/status` — Detailed Gateway & model diagnostics.
+  - `GET /api/status` — Authenticated Gateway & model diagnostics (`authVerified`, `availableProviders`, `firebaseAuth` metadata).
   - `GET /api/tools`, `POST /api/tools/validate`, `POST /api/execute` — Tool catalog, argument validation, `HIGH`-risk confirmation gating, and D1 audit recording.
   - `POST /api/voice` — Strict provider routing (`auto`, `gemini`, `openai`, `cloudflare`) + trailing turn deduplication + structured error taxonomy (`auth`, `quota`, `model`, `timeout`, `server`).
   - `POST /api/tts` — Gemini `gemini-3.8-flash-tts` + OpenAI `tts-1` PCM speech synthesis (`24000 Hz`, RIFF/WAVE unwrapped).
@@ -57,8 +57,8 @@ npx wrangler deploy
 
 ## CI/CD Workflows (`.github/workflows/`)
 
-- **`deploy-worker.yml`**: Runs `npm run check` (`node --check src/index.js`) and `npm test` (`node --test tests/worker.test.mjs`), deploys `ultra-ai-voice` via `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` secrets on pushes to `main`, and probes `/health`.
-- **`build-apk.yml`**: Runs `lintDebug`, `testDebugUnitTest`, and `assembleDebug`, uploading `ULTRA-AI-debug-apk`; conditionally builds & uploads `ULTRA-AI-release-apk` when `RELEASE_KEYSTORE_BASE64`, `STORE_PASSWORD`, and `KEY_PASSWORD` secrets are configured.
+- **`deploy-worker.yml`**: Runs `npm run check` (`node --check src/index.js`) and `npm test` (`node --test tests/worker.test.mjs`), requires `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` on pushes to `main` (fails rather than skipping), deploys `ultra-ai-voice`, and verifies live `/health` returns `ok: true`.
+- **`build-apk.yml`**: Requires `ULTRA_AUTH_TOKEN` GitHub Secret and writes it securely to `.env` (`umask 077`, never echoed) for `BuildConfig.ULTRA_AUTH_TOKEN`, runs `lintDebug`, `testDebugUnitTest`, and `assembleDebug`, uploads `ULTRA-AI-debug-apk`, and conditionally builds `ULTRA-AI-release-apk` when release signing secrets are set.
 
 ## Permissions & Revocation Guide
 

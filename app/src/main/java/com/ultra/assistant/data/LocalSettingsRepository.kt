@@ -159,12 +159,27 @@ data class UltraSettings(
             return if (cleanPath.isEmpty()) "$cleanBase/" else "$cleanBase/$cleanPath"
         }
 
-        fun resolveWorkerAuthToken(rawToken: String?): String {
-            val explicit = rawToken?.trim().orEmpty()
-            if (explicit.isNotEmpty()) return explicit
-            val buildToken = BuildConfig.ULTRA_AUTH_TOKEN.trim()
-            return if (buildToken == "ULTRA_AUTH_TOKEN_NOT_SET") "" else buildToken
+        private const val TOKEN_PLACEHOLDER = "ULTRA_AUTH_TOKEN_NOT_SET"
+
+        fun sanitizeWorkerAuthToken(raw: String?): String {
+            var clean = raw?.trim().orEmpty()
+            while (clean.startsWith("Bearer ", ignoreCase = true)) {
+                clean = clean.substring(7).trim()
+            }
+            return if (clean.isEmpty() || clean == TOKEN_PLACEHOLDER) "" else clean
         }
+
+        fun isBuildTimeTokenConfigured(): Boolean =
+            sanitizeWorkerAuthToken(BuildConfig.ULTRA_AUTH_TOKEN).isNotEmpty()
+
+        fun resolveWorkerAuthToken(rawToken: String?): String {
+            val explicit = sanitizeWorkerAuthToken(rawToken)
+            if (explicit.isNotEmpty()) return explicit
+            return sanitizeWorkerAuthToken(BuildConfig.ULTRA_AUTH_TOKEN)
+        }
+
+        fun hasWorkerAuthToken(rawToken: String?): Boolean =
+            resolveWorkerAuthToken(rawToken).isNotEmpty()
     }
 }
 
@@ -284,7 +299,7 @@ class LocalSettingsRepository(context: Context) {
             data[KEY_AI_SPEED_PROFILE] = next.aiSpeedProfile.name
             data[KEY_GEMINI_MODEL] = next.geminiModel
             data[KEY_WORKER_ENDPOINT] = normalizedWorker
-            data[KEY_WORKER_TOKEN] = next.workerAuthToken.trim()
+            data[KEY_WORKER_TOKEN] = UltraSettings.sanitizeWorkerAuthToken(next.workerAuthToken)
             data[KEY_BG_STYLE] = next.backgroundStyle.name
             data[KEY_THEME_STYLE] = next.uiThemeStyle.name
             data[KEY_FLOATING_ASSISTANT] = next.floatingAssistantEnabled

@@ -12,6 +12,7 @@ import com.ultra.assistant.brain.AgentManager
 import com.ultra.assistant.brain.BrainTelemetryState
 import com.ultra.assistant.brain.PendingToolConfirmation
 import com.ultra.assistant.brain.UiState
+import com.ultra.assistant.brain.WorkerHealthSnapshot
 import com.ultra.assistant.control.AccessibleScreenSnapshot
 import com.ultra.assistant.control.AppController
 import com.ultra.assistant.control.BrowserController
@@ -133,6 +134,7 @@ class UltraViewModel(
     val liveAgentStatus: StateFlow<String> = agentManager.liveStatusFlow
     val onlineDiagnostic: StateFlow<String> = agentManager.modelRouter.onlineDiagnosticFlow
     val lastUsedProvider: StateFlow<String> = agentManager.modelRouter.lastUsedProviderFlow
+    val workerHealthSnapshot: StateFlow<WorkerHealthSnapshot> = agentManager.modelRouter.workerHealthSnapshotFlow
     val notifications: StateFlow<List<CapturedNotification>> = NotificationRepository.notificationsFlow
     val screenSnapshot: StateFlow<AccessibleScreenSnapshot?> = UltraAccessibilityService.latestSnapshotFlow
 
@@ -495,6 +497,7 @@ class UltraViewModel(
         workerToken: String = settings.value.workerAuthToken
     ) {
         val normalizedWorkerUrl = UltraSettings.normalizeWorkerEndpoint(workerUrl)
+        val sanitizedToken = UltraSettings.sanitizeWorkerAuthToken(workerToken)
         val matchingProfile = AiSpeedProfile.entries.firstOrNull { it.modelId == geminiModel }
             ?: settings.value.aiSpeedProfile
         agentManager.modelRouter.resetSessionRoutingCaches()
@@ -505,18 +508,20 @@ class UltraViewModel(
                     aiSpeedProfile = matchingProfile,
                     geminiModel = geminiModel,
                     workerEndpoint = normalizedWorkerUrl,
-                    workerAuthToken = workerToken
+                    workerAuthToken = sanitizedToken
                 )
             }
+            agentManager.securityManager.refreshAudit()
             _statusBanner.value = "AI Brain & Cloudflare Worker updated."
         }
     }
 
     fun testWorkerConnection(workerUrl: String, workerToken: String) {
         val normalizedWorkerUrl = UltraSettings.normalizeWorkerEndpoint(workerUrl)
+        val sanitizedToken = UltraSettings.sanitizeWorkerAuthToken(workerToken)
         viewModelScope.launch {
             _workerHealthStatus.value = "Testing $normalizedWorkerUrl..."
-            val res = agentManager.modelRouter.testWorkerHealth(normalizedWorkerUrl, workerToken)
+            val res = agentManager.modelRouter.testWorkerHealth(normalizedWorkerUrl, sanitizedToken)
             val msg = res.getOrElse { "Failed: ${it.message ?: "unreachable"}" }
             _workerHealthStatus.value = msg
             _statusBanner.value = msg

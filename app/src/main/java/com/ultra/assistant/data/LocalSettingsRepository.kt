@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.ultra.assistant.BuildConfig
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -81,24 +82,58 @@ data class UltraSettings(
     val batteryConsciousListening: Boolean = true
 ) {
     companion object {
-        const val DEFAULT_WORKER_ENDPOINT = "https://ultra-ai-assistant.ultraloader.workers.dev"
+        const val DEFAULT_WORKER_ENDPOINT = "https://ultra-ai-voice.ultraloader.workers.dev/"
+        private const val LEGACY_WORKER_HOST = "ultra-ai-assistant.ultraloader.workers.dev"
 
         fun normalizeWorkerEndpoint(raw: String?): String {
             var clean = raw?.trim().orEmpty()
-            while (clean.endsWith("/")) {
-                clean = clean.dropLast(1)
-            }
-            for (suffix in listOf("/api/voice", "/api/transcribe", "/api/tts", "/health")) {
-                if (clean.endsWith(suffix, ignoreCase = true)) {
-                    clean = clean.dropLast(suffix.length).trimEnd('/')
+                .substringBefore("?")
+                .substringBefore("#")
+                .trim()
+            val suffixes = listOf(
+                "/api/tools/validate",
+                "/api/transcribe",
+                "/api/voice",
+                "/api/tts",
+                "/api/tools",
+                "/api/tasks",
+                "/api/audit",
+                "/health"
+            )
+            var changed = true
+            while (changed) {
+                changed = false
+                while (clean.endsWith("/")) {
+                    clean = clean.dropLast(1)
+                    changed = true
+                }
+                for (suffix in suffixes) {
+                    if (clean.endsWith(suffix, ignoreCase = true)) {
+                        clean = clean.dropLast(suffix.length)
+                        changed = true
+                    }
                 }
             }
             val lower = clean.lowercase()
-            val isLegacyPlaceholder = clean.isBlank() ||
-                (!lower.startsWith("http://") && !lower.startsWith("https://")) ||
+            val isLegacyOrInsecure = clean.isBlank() ||
+                !lower.startsWith("https://") ||
+                lower.contains(LEGACY_WORKER_HOST) ||
                 lower.contains("example.workers.dev") ||
                 lower.contains("your-worker")
-            return if (isLegacyPlaceholder) DEFAULT_WORKER_ENDPOINT else clean
+            return if (isLegacyOrInsecure) DEFAULT_WORKER_ENDPOINT else "$clean/"
+        }
+
+        fun buildWorkerEndpointUrl(baseUrl: String?, path: String): String {
+            val cleanBase = normalizeWorkerEndpoint(baseUrl).trimEnd('/')
+            val cleanPath = path.trim().trimStart('/').trimEnd('/')
+            return if (cleanPath.isEmpty()) "$cleanBase/" else "$cleanBase/$cleanPath"
+        }
+
+        fun resolveWorkerAuthToken(rawToken: String?): String {
+            val explicit = rawToken?.trim().orEmpty()
+            if (explicit.isNotEmpty()) return explicit
+            val buildToken = BuildConfig.ULTRA_AUTH_TOKEN.trim()
+            return if (buildToken == "ULTRA_AUTH_TOKEN_NOT_SET") "" else buildToken
         }
     }
 }

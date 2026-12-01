@@ -26,14 +26,19 @@ ULTRA AI বিদ্যমান `ULTRA-AI-Assistant` প্রজেক্ট�
 - **Display Over Other Apps**: ভাসমান `FloatingDot` ব্যবহারের জন্য প্রয়োজন।
 - **Device Administrator**: `lock phone` / `ফোন লক` কমান্ডের জন্য সক্রিয় করতে হয় (অ্যাপ আনইনস্টল করার আগে Device Admin বন্ধ করতে হবে)।
 
-## Cloudflare Workers + D1 + KV সেটআপ
+## Cloudflare Workers (`ultra-ai-voice`) সেটআপ
+
+- **অফিশিয়াল Worker URL**: `https://ultra-ai-voice.ultraloader.workers.dev/`
+- **Worker Secrets**: `ULTRA_AUTH_TOKEN` (অবশ্যই Android অ্যাপের Settings বা `.env`-এর সাথে মিলতে হবে), `GEMINI_API_KEY`, `OPENAI_API_KEY` এবং `[ai]` বাইন্ডিং `AI`।
 
 ```bash
-npx wrangler d1 create ultra_ai_db
-npx wrangler d1 migrations apply ultra_ai_db --remote
-npx wrangler kv namespace create ULTRA_KV
+npx wrangler secret put ULTRA_AUTH_TOKEN
 npx wrangler secret put GEMINI_API_KEY
 npx wrangler secret put OPENAI_API_KEY
+# ঐচ্ছিক D1/KV ব্যবহারের জন্য প্রকৃত ID তৈরি করে wrangler.toml-এ uncomment করুন:
+# npx wrangler d1 create ultra_ai_db
+# npx wrangler d1 migrations apply ultra_ai_db --remote
+# npx wrangler kv namespace create ULTRA_KV
 npx wrangler deploy
 ```
 

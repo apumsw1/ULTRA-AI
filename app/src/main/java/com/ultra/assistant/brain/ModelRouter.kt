@@ -57,6 +57,9 @@ class ModelRouter(
     private val _onlineDiagnostic = MutableStateFlow("")
     val onlineDiagnosticFlow: StateFlow<String> = _onlineDiagnostic.asStateFlow()
 
+    private val _lastStreamProvider = MutableStateFlow("Online • Gemini")
+    val lastStreamProviderFlow: StateFlow<String> = _lastStreamProvider.asStateFlow()
+
     @Volatile
     private var firebaseAiRejectedForSession: Boolean = false
 
@@ -238,25 +241,26 @@ class ModelRouter(
         languageHint: String
     ): Result<ByteArray> = withContext(Dispatchers.IO) {
         try {
-            val cleanBase = UltraSettings.normalizeWorkerEndpoint(baseUrl)
+            val endpoint = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/api/tts")
+            val effectiveToken = UltraSettings.resolveWorkerAuthToken(authToken)
             val bodyJson = JSONObject().apply {
                 put("text", text)
                 put("gender", gender.name)
                 put("language", languageHint)
             }
             val reqBuilder = Request.Builder()
-                .url("$cleanBase/api/tts")
+                .url(endpoint)
                 .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            if (authToken.isNotBlank()) {
-                reqBuilder.header("Authorization", "Bearer ${authToken.trim()}")
+            if (effectiveToken.isNotBlank()) {
+                reqBuilder.header("Authorization", "Bearer $effectiveToken")
             }
             httpClient.newCall(reqBuilder.build()).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    if (response.code in setOf(404, 405, 501, 503)) {
+                    if (response.code in setOf(401, 404, 405, 501, 503)) {
                         workerTtsUnavailableForSession = true
                     }
-                    return@withContext Result.failure(IllegalStateException("Worker TTS HTTP ${response.code}"))
+                    return@withContext Result.failure(IllegalStateException(parseWorkerError(response.code, raw)))
                 }
                 val obj = JSONObject(raw)
                 val audioB64 = obj.optString("audioBase64", "").trim()
@@ -365,7 +369,8 @@ class ModelRouter(
         languageHint: String
     ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
         try {
-            val cleanBase = UltraSettings.normalizeWorkerEndpoint(baseUrl)
+            val endpoint = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/api/transcribe")
+            val effectiveToken = UltraSettings.resolveWorkerAuthToken(authToken)
             val audioB64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
             val bodyJson = JSONObject().apply {
                 put("audioBase64", audioB64)
@@ -373,10 +378,10 @@ class ModelRouter(
                 put("language", languageHint)
             }
             val reqBuilder = Request.Builder()
-                .url("$cleanBase/api/transcribe")
+                .url(endpoint)
                 .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            if (authToken.isNotBlank()) {
-                reqBuilder.header("Authorization", "Bearer ${authToken.trim()}")
+            if (effectiveToken.isNotBlank()) {
+                reqBuilder.header("Authorization", "Bearer $effectiveToken")
             }
             httpClient.newCall(reqBuilder.build()).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
@@ -617,7 +622,8 @@ Instructions:
         languageLabel: String
     ): Result<Pair<String, ReasoningDecision>> = withContext(Dispatchers.IO) {
         try {
-            val cleanBase = UltraSettings.normalizeWorkerEndpoint(baseUrl)
+            val endpoint = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/api/voice")
+            val effectiveToken = UltraSettings.resolveWorkerAuthToken(authToken)
             val historyArray = JSONArray().apply {
                 history.takeLast(10).forEach { (role, content) ->
                     put(JSONObject().put("role", role).put("content", content.take(1500)))
@@ -626,6 +632,7 @@ Instructions:
             val bodyJson = JSONObject().apply {
                 put("message", userMessage)
                 put("prompt", userMessage)
+                put("provider", "auto")
                 put("model", effectiveModel)
                 put("language", languageLabel)
                 put("history", historyArray)
@@ -635,37 +642,27 @@ Instructions:
                 }
             }
             val bodyStr = bodyJson.toString()
-            val endpoints = listOf("$cleanBase/api/voice", "$cleanBase/")
-            var lastFailure: Result<Pair<String, ReasoningDecision>>? = null
-
-            for ((idx, endpoint) in endpoints.withIndex()) {
-                val reqBuilder = Request.Builder()
-                    .url(endpoint)
-                    .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                if (authToken.isNotBlank()) {
-                    reqBuilder.header("Authorization", "Bearer ${authToken.trim()}")
-                }
-                httpClient.newCall(reqBuilder.build()).execute().use { response ->
-                    val raw = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) {
-                        val friendlyErr = parseWorkerError(response.code, raw)
-                        if (idx == 0 && (response.code == 404 || response.code == 405)) {
-                            lastFailure = Result.failure(IllegalStateException(friendlyErr))
-                            return@use
-                        }
-                        _onlineDiagnostic.value = friendlyErr
-                        return@withContext Result.failure(IllegalStateException(friendlyErr))
-                    }
-                    val parsed = parseWorkerAgentResponse(raw)
-                    parsed.onSuccess { (label, _) ->
-                        _onlineDiagnostic.value = "Connected ($label)"
-                    }.onFailure { err ->
-                        _onlineDiagnostic.value = sanitizeOnlineError(err.message ?: "Gateway error")
-                    }
-                    return@withContext parsed
-                }
+            val reqBuilder = Request.Builder()
+                .url(endpoint)
+                .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            if (effectiveToken.isNotBlank()) {
+                reqBuilder.header("Authorization", "Bearer $effectiveToken")
             }
-            lastFailure ?: Result.failure(IllegalStateException("Cloudflare Worker unreachable"))
+            httpClient.newCall(reqBuilder.build()).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val friendlyErr = parseWorkerError(response.code, raw)
+                    _onlineDiagnostic.value = friendlyErr
+                    return@withContext Result.failure(IllegalStateException(friendlyErr))
+                }
+                val parsed = parseWorkerAgentResponse(raw)
+                parsed.onSuccess { (label, _) ->
+                    _onlineDiagnostic.value = "Connected ($label)"
+                }.onFailure { err ->
+                    _onlineDiagnostic.value = sanitizeOnlineError(err.message ?: "Gateway error")
+                }
+                return@withContext parsed
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -678,40 +675,33 @@ Instructions:
 
     suspend fun testWorkerHealth(baseUrl: String, authToken: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val cleanBase = UltraSettings.normalizeWorkerEndpoint(baseUrl)
-            val targets = listOf("$cleanBase/health", "$cleanBase/")
-            var lastErrorMsg = "Health check failed"
-
-            for ((idx, targetUrl) in targets.withIndex()) {
-                val reqBuilder = Request.Builder().url(targetUrl).get()
-                if (authToken.isNotBlank()) {
-                    reqBuilder.header("Authorization", "Bearer ${authToken.trim()}")
-                }
-                httpClient.newCall(reqBuilder.build()).execute().use { response ->
-                    val raw = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) {
-                        lastErrorMsg = parseWorkerError(response.code, raw)
-                        if (idx == 0 && (response.code == 404 || response.code == 405)) {
-                            return@use
-                        }
-                        throw IllegalStateException(lastErrorMsg)
-                    }
-                    val summary = runCatching {
-                        val json = JSONObject(raw)
-                        val providers = json.optJSONObject("providers")
-                        if (providers != null) {
-                            "Workers AI=${providers.optBoolean("workersAi")}, Gemini=${providers.optBoolean("gemini")}, OpenAI=${providers.optBoolean("openai")}"
-                        } else {
-                            json.optString("service", json.optString("status", "Healthy")).ifBlank { "Healthy" }
-                        }
-                    }.getOrElse {
-                        raw.trim().take(60).ifBlank { "Healthy" }
-                    }
-                    _onlineDiagnostic.value = "Health OK ($summary)"
-                    return@runCatching "Cloudflare Gateway Ready • $summary"
-                }
+            val targetUrl = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/health")
+            val effectiveToken = UltraSettings.resolveWorkerAuthToken(authToken)
+            val reqBuilder = Request.Builder().url(targetUrl).get()
+            if (effectiveToken.isNotBlank()) {
+                reqBuilder.header("Authorization", "Bearer $effectiveToken")
             }
-            throw IllegalStateException(lastErrorMsg)
+            httpClient.newCall(reqBuilder.build()).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val errMsg = parseWorkerError(response.code, raw)
+                    throw IllegalStateException(errMsg)
+                }
+                val summary = runCatching {
+                    val json = JSONObject(raw)
+                    val providers = json.optJSONObject("providers")
+                    val aiReady = json.optBoolean("aiConfigured", providers?.optBoolean("workersAi") ?: false)
+                    val geminiReady = json.optBoolean("geminiConfigured", providers?.optBoolean("gemini") ?: false)
+                    val openAiReady = json.optBoolean("openaiConfigured", providers?.optBoolean("openai") ?: false)
+                    val authReady = json.optBoolean("authConfigured", false)
+                    val statusText = json.optString("status", "online").ifBlank { "online" }
+                    "Status=$statusText, Auth=$authReady, AI=$aiReady, Gemini=$geminiReady, OpenAI=$openAiReady"
+                }.getOrElse {
+                    raw.trim().take(60).ifBlank { "Online" }
+                }
+                _onlineDiagnostic.value = "Health OK ($summary)"
+                return@runCatching "Health OK • Cloudflare Gateway Ready ($summary)"
+            }
         }.onFailure { err ->
             _onlineDiagnostic.value = sanitizeOnlineError(err.message ?: "Health check failed")
         }
@@ -762,7 +752,8 @@ Instructions:
             languageLabel = languageLabel
         )
         workerRes.fold(
-            onSuccess = { (_, decision) ->
+            onSuccess = { (providerLabel, decision) ->
+                _lastStreamProvider.value = providerLabel
                 val prefix = if (decision.thoughtSummary.isNotBlank()) "<thought>${decision.thoughtSummary}</thought>" else ""
                 emit(prefix + decision.directReply)
             },
@@ -798,7 +789,12 @@ Instructions:
                     }
                 }
             }
-            _onlineDiagnostic.value = "Connected ($configuredModel)"
+            if (buffer.isBlank()) {
+                throw IllegalStateException("Gemini returned an empty stream")
+            }
+            val label = "Online • $configuredModel"
+            _lastStreamProvider.value = label
+            _onlineDiagnostic.value = "Connected ($label)"
         } catch (e: Exception) {
             if (e is CancellationException && e !is TimeoutCancellationException) throw e
             if (isAuthOrAppCheckError(e)) {
@@ -825,6 +821,8 @@ Instructions:
             val detail = obj.optString("provider_message").ifBlank { obj.optString("detail") }.trim()
             val pCode = obj.optString("provider_code").trim()
             when {
+                code == 401 -> "Worker auth failed (HTTP 401): ${err.ifBlank { "check Bearer token" }}"
+                code == 503 -> "Worker configuration error (HTTP 503): ${err.ifBlank { "missing server secret or binding" }}"
                 pCode == "credit_balance_exhausted" || code == 429 ->
                     "Cloudflare gateway quota exhausted (HTTP $code)"
                 err.isNotBlank() && detail.isNotBlank() -> "$err: ${detail.take(90)}"
@@ -832,7 +830,12 @@ Instructions:
                 else -> "Gateway HTTP $code"
             }
         }.getOrNull()
-        return sanitizeOnlineError(jsonMsg ?: "Gateway HTTP $code")
+        val fallback = when (code) {
+            401 -> "Worker auth failed (HTTP 401): invalid or missing Bearer token"
+            503 -> "Worker configuration error (HTTP 503)"
+            else -> "Gateway HTTP $code"
+        }
+        return sanitizeOnlineError(jsonMsg ?: fallback)
     }
 
     private fun sanitizeOnlineError(raw: String): String {

@@ -440,7 +440,7 @@ class AgentManager(
             if (visibleReply.isBlank()) {
                 StreamOutcome.Failed("Empty AI response")
             } else {
-                StreamOutcome.Success(StreamResult("Online • ChatGPT Brain", visibleReply, thought))
+                StreamOutcome.Success(StreamResult(modelRouter.lastStreamProviderFlow.value, visibleReply, thought))
             }
         } catch (e: CancellationException) {
             _isStreaming.value = false

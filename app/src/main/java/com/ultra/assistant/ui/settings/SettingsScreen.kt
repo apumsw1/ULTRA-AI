@@ -21,10 +21,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -44,7 +47,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.ultra.assistant.BuildConfig
 import com.ultra.assistant.R
 import com.ultra.assistant.control.DeviceInfoReport
 import com.ultra.assistant.data.AiOperatingMode
@@ -111,6 +117,9 @@ fun SettingsScreen(
     var displayNameInput by remember(settings.userDisplayName) { mutableStateOf(settings.userDisplayName) }
     var workerUrl by remember(settings.workerEndpoint) { mutableStateOf(settings.workerEndpoint) }
     var workerToken by remember(settings.workerAuthToken) { mutableStateOf(settings.workerAuthToken) }
+    var showWorkerToken by remember { mutableStateOf(false) }
+    val hasBuildTimeWorkerToken = BuildConfig.ULTRA_AUTH_TOKEN.isNotBlank() &&
+        BuildConfig.ULTRA_AUTH_TOKEN != "ULTRA_AUTH_TOKEN_NOT_SET"
     var wakePhrase by remember(settings.wakePhrase) { mutableStateOf(settings.wakePhrase) }
     var speed by remember(settings.voiceSpeed) { mutableFloatStateOf(settings.voiceSpeed) }
     var pitch by remember(settings.voicePitch) { mutableFloatStateOf(settings.voicePitch) }
@@ -229,25 +238,56 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = workerUrl,
                     onValueChange = { workerUrl = it },
-                    label = { Text("Cloudflare Worker URL (Free Plan Ready)") },
+                    label = { Text("Cloudflare Worker URL") },
                     placeholder = { Text(UltraSettings.DEFAULT_WORKER_ENDPOINT) },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_worker_url_input")
                 )
                 OutlinedTextField(
                     value = workerToken,
                     onValueChange = { workerToken = it },
-                    label = { Text("Worker Bearer Token (Optional)") },
+                    label = { Text("Worker Bearer Token (ULTRA_AUTH_TOKEN)") },
+                    placeholder = {
+                        Text(
+                            if (hasBuildTimeWorkerToken) {
+                                "Using build-configured token (enter override here)"
+                            } else {
+                                "Matches Cloudflare ULTRA_AUTH_TOKEN secret"
+                            }
+                        )
+                    },
+                    visualTransformation = if (showWorkerToken) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showWorkerToken = !showWorkerToken }) {
+                            Icon(
+                                imageVector = if (showWorkerToken) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (showWorkerToken) "Hide Worker token" else "Show Worker token"
+                            )
+                        }
+                    },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_worker_token_input")
                 )
                 if (!workerHealthStatus.isNullOrBlank() || onlineDiagnostic.isNotBlank()) {
+                    val statusText = workerHealthStatus ?: "Online Status: $onlineDiagnostic"
+                    val statusColor = when {
+                        statusText.contains("Failed", true) ||
+                            statusText.contains("401", true) ||
+                            statusText.contains("503", true) ||
+                            statusText.contains("unreachable", true) -> CrimsonAlert
+                        statusText.contains("OK", true) ||
+                            statusText.contains("Connected", true) ||
+                            statusText.contains("Ready", true) -> EmeraldVerified
+                        else -> AmberWarning
+                    }
                     Text(
-                        text = workerHealthStatus ?: "Online Status: $onlineDiagnostic",
+                        text = statusText,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if ((workerHealthStatus ?: onlineDiagnostic).contains("OK", true) ||
-                            (workerHealthStatus ?: onlineDiagnostic).contains("Connected", true)
-                        ) EmeraldVerified else AmberWarning
+                        color = statusColor
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -260,6 +300,7 @@ fun SettingsScreen(
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
+                            .testTag("settings_save_ai_config_button")
                     ) {
                         Text("Save AI Config")
                     }

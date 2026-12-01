@@ -300,18 +300,39 @@ class UltraRobolectricTest {
         freshPrefs.edit().clear().commit()
         val settingsRepo = LocalSettingsRepository(context)
         assertEquals("Auto", settingsRepo.language())
-        assertEquals("https://ultra-ai-assistant.ultraloader.workers.dev", settingsRepo.workerEndpoint())
+        assertEquals("https://ultra-ai-voice.ultraloader.workers.dev/", settingsRepo.workerEndpoint())
         assertEquals(0f, VoiceAssistantService.voiceLevelFlow.value, 0.001f)
     }
 
     @Test
     fun `worker endpoint normalization and flexible response parsing support custom worker shapes`() {
-        val expected = "https://ultra-ai-assistant.ultraloader.workers.dev"
+        val expected = "https://ultra-ai-voice.ultraloader.workers.dev/"
         assertEquals(expected, com.ultra.assistant.data.UltraSettings.DEFAULT_WORKER_ENDPOINT)
-        assertEquals(expected, com.ultra.assistant.data.UltraSettings.normalizeWorkerEndpoint("https://ultra-ai-assistant.ultraloader.workers.dev/"))
+        assertEquals(expected, com.ultra.assistant.data.UltraSettings.normalizeWorkerEndpoint("https://ultra-ai-voice.ultraloader.workers.dev"))
+        assertEquals(expected, com.ultra.assistant.data.UltraSettings.normalizeWorkerEndpoint("https://ultra-ai-voice.ultraloader.workers.dev///api/voice///"))
+        assertEquals(expected, com.ultra.assistant.data.UltraSettings.normalizeWorkerEndpoint("https://ultra-ai-voice.ultraloader.workers.dev/health?token=ignored"))
+        assertEquals(expected, com.ultra.assistant.data.UltraSettings.normalizeWorkerEndpoint("https://ultra-ai-assistant.ultraloader.workers.dev"))
         assertEquals(expected, com.ultra.assistant.data.UltraSettings.normalizeWorkerEndpoint("https://ultra-ai-assistant.ultraloader.workers.dev/api/voice"))
+        assertEquals(expected, com.ultra.assistant.data.UltraSettings.normalizeWorkerEndpoint("http://ultra-ai-voice.ultraloader.workers.dev"))
         assertEquals(expected, com.ultra.assistant.data.UltraSettings.normalizeWorkerEndpoint(""))
         assertEquals(expected, com.ultra.assistant.data.UltraSettings.normalizeWorkerEndpoint("https://example.workers.dev"))
+
+        assertEquals(
+            "https://ultra-ai-voice.ultraloader.workers.dev/health",
+            com.ultra.assistant.data.UltraSettings.buildWorkerEndpointUrl(expected, "/health")
+        )
+        assertEquals(
+            "https://ultra-ai-voice.ultraloader.workers.dev/api/voice",
+            com.ultra.assistant.data.UltraSettings.buildWorkerEndpointUrl("https://ultra-ai-voice.ultraloader.workers.dev/api/voice/", "/api/voice")
+        )
+        assertEquals(
+            "https://ultra-ai-voice.ultraloader.workers.dev/api/transcribe",
+            com.ultra.assistant.data.UltraSettings.buildWorkerEndpointUrl("https://ultra-ai-assistant.ultraloader.workers.dev", "api/transcribe")
+        )
+        assertEquals(
+            "https://ultra-ai-voice.ultraloader.workers.dev/api/tts",
+            com.ultra.assistant.data.UltraSettings.buildWorkerEndpointUrl(expected, "/api/tts")
+        )
 
         val standard = com.ultra.assistant.brain.ModelRouter.parseWorkerAgentResponse(
             """{"ok":true,"provider":"workers-ai","thoughtSummary":"Checked intent","reply":"Hello from Ultra!","toolCalls":[{"toolId":"open_app","argsJson":"{\"appName\":\"YouTube\"}"}]}"""

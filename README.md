@@ -15,11 +15,11 @@ ULTRA AI transforms `ULTRA-AI-Assistant` into an integrated, tool-using Android 
   - `BrowserController`: Validates `http://` / `https://` URLs and launches Google or YouTube Music search.
   - `DeviceManagementController` + `UltraDeviceAdminReceiver`: Reads device diagnostics and executes `lockNow()` only when user-activated in Android Device Admin settings.
 - **Typed Tool Execution (`com.ultra.assistant.tools`)**:
-  - 13 registered tools (`open_app`, `get_accessible_screen`, `click_ui_element`, `type_text`, `scroll_screen`, `press_back`, `get_notifications`, `prepare_sms`, `open_browser`, `search_web`, `get_device_information`, `create_reminder`, `manage_approved_automation`) with argument validation, risk levels (`LOW`/`MEDIUM`/`HIGH`), confirmation dialogs, and persistent audit logs.
+  - 21 registered tools (`open_app`, `search_youtube`, `control_media_volume`, `toggle_flashlight`, `open_device_settings`, `make_phone_call`, `navigate_system`, `get_accessible_screen`, `read_screen_aloud`, `click_ui_element`, `type_text`, `scroll_screen`, `press_back`, `get_notifications`, `prepare_sms`, `manage_email`, `open_browser`, `search_web`, `get_device_information`, `create_reminder`, `manage_approved_automation`) with argument validation, risk levels (`LOW`/`MEDIUM`/`HIGH`), confirmation dialogs, and session audit logs.
 - **Voice & Overlay (`com.ultra.assistant`)**:
-  - `VoiceAssistantService` (foreground microphone service), `SpeechRecognizer`, `TextToSpeech`, `WakeWordEngine`, `LanguageManager` (English, বাংলা, हिन्दी), `FloatingDot`, and WorkManager `TaskReminderWorker`.
+  - `VoiceAssistantService` (foreground microphone service), `ContinuousAudioCaptureEngine`, `VoiceAudioController`, `WakeWordEngine`, `LanguageManager` (English, বাংলা, हिन्दी), `FloatingDot`, and WorkManager `TaskReminderWorker`.
 - **Encrypted Memory & Privacy (`com.ultra.assistant.memory`)**:
-  - Room database with `MemoryCrypto` (Android Keystore AES-256-GCM), `PrivacyGuard` (blocks OTPs/passwords/tokens/private SMS & notifications from auto-memory), TTL expiration, and user deletion.
+  - Ephemeral session store + Room database schema with `MemoryCrypto` (Android Keystore AES-256-GCM), `PrivacyGuard` (blocks OTPs/passwords/tokens/private SMS & notifications), TTL expiration, and user deletion.
 
 ## Permissions & Revocation Guide
 
@@ -29,23 +29,28 @@ ULTRA AI transforms `ULTRA-AI-Assistant` into an integrated, tool-using Android 
 - **Display Over Other Apps**: Opt-in for the optional `FloatingDot` quick-launch orb.
 - **Device Administrator**: Opt-in for voice/agent `lock_screen`. Requires deactivation in `Settings > Security > Device admin apps` before uninstalling.
 
-## Cloudflare Workers + D1 + KV Setup (Free Plan Compatible)
+## Cloudflare Workers (`ultra-ai-voice`) Setup
+
+- **Official Worker Base URL**: `https://ultra-ai-voice.ultraloader.workers.dev/`
+- **Endpoints**: `GET /health`, `POST /api/voice`, `POST /api/transcribe`, `POST /api/tts`
+- **Required/Optional Worker Secrets** (`npx wrangler secret put`):
+  - `ULTRA_AUTH_TOKEN` — Required Bearer token for protected endpoints (fail-closed in production unless `DEV_ALLOW_UNAUTHENTICATED = "true"` is set explicitly for local dev). Configure the matching token in the Android app's **Settings > Worker Bearer Token** or via `.env` / Secrets (`ULTRA_AUTH_TOKEN`).
+  - `GEMINI_API_KEY` — Gemini REST + TTS + Transcription fallback.
+  - `OPENAI_API_KEY` — OpenAI GPT + Whisper/TTS fallback.
+- **Workers AI Binding**: `[ai] binding = "AI"` is enabled in `wrangler.toml`.
 
 ```bash
-# 1. Create D1 database and update database_id in wrangler.toml
-npx wrangler d1 create ultra_ai_db
-npx wrangler d1 migrations apply ultra_ai_db --remote
-
-# 2. Create KV namespace for rate limiting and update id in wrangler.toml
-npx wrangler kv namespace create ULTRA_KV
-
-# 3. Configure encrypted provider secrets
+# 1. Configure encrypted Worker secrets (do not commit values to git)
+npx wrangler secret put ULTRA_AUTH_TOKEN
 npx wrangler secret put GEMINI_API_KEY
 npx wrangler secret put OPENAI_API_KEY
-# Optional bearer auth secret:
-npx wrangler secret put ULTRA_AUTH_TOKEN
 
-# 4. Deploy Worker
+# 2. Optional D1 & KV setup (create real IDs before uncommenting bindings in wrangler.toml)
+# npx wrangler d1 create ultra_ai_db
+# npx wrangler d1 migrations apply ultra_ai_db --remote
+# npx wrangler kv namespace create ULTRA_KV
+
+# 3. Deploy Worker
 npx wrangler deploy
 ```
 

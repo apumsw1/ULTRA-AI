@@ -4,12 +4,44 @@
  * plus optional D1 SQLite & KV rate limiting.
  */
 
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Ultra-Client",
-  "Content-Type": "application/json; charset=utf-8"
-};
+const WORKER_BASE_URL = "https://ultra-ai-voice.ultraloader.workers.dev/";
+const WORKER_VERSION = "2.5.0";
+const UPSTREAM_TIMEOUT_MS = 25000;
+const ALLOWED_GEMINI_MODELS = new Set([
+  "gemini-3.8-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-4-argon"
+]);
+
+function resolveCorsHeaders(request, env) {
+  const allowedRaw = typeof env?.ALLOWED_ORIGINS === "string" ? env.ALLOWED_ORIGINS.trim() : "";
+  const requestOrigin = request?.headers?.get("Origin") || "";
+  let allowOrigin = "*";
+  if (allowedRaw && allowedRaw !== "*") {
+    const allowedList = allowedRaw.split(",").map((s) => s.trim()).filter(Boolean);
+    if (requestOrigin && allowedList.includes(requestOrigin)) {
+      allowOrigin = requestOrigin;
+    } else if (allowedList.length > 0) {
+      allowOrigin = allowedList[0];
+    }
+  }
+  return {
+    "Access-Control-Allow-Origin": allowOrigin,
+    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Ultra-Client",
+    "Cache-Control": "no-store",
+    "Vary": "Origin",
+    "Content-Type": "application/json; charset=utf-8"
+  };
+}
+
+function normalizePathname(rawPath) {
+  const collapsed = String(rawPath || "/").replace(/\/{2,}/g, "/");
+  if (collapsed.length > 1 && collapsed.endsWith("/")) {
+    return collapsed.slice(0, -1);
+  }
+  return collapsed || "/";
+}
 
 /**
  * Canonical 21-tool schema registry mirrored with Android ToolRegistry.kt.
@@ -152,10 +184,13 @@ const TOOL_SCHEMAS = {
   }
 };
 
-function reply(data, status = 200) {
+function reply(data, status = 200, request = null, env = null, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: CORS_HEADERS
+    headers: {
+      ...resolveCorsHeaders(request, env),
+      ...extraHeaders
+    }
   });
 }
 
@@ -259,12 +294,65 @@ async function checkRateLimit(request, env) {
   }
 }
 
-function isAuthorized(request, env) {
-  const configuredToken = env.ULTRA_AUTH_TOKEN;
-  if (!configuredToken) return true;
+function timingSafeEqualString(a, b) {
+  const enc = new TextEncoder();
+  const bytesA = enc.encode(String(a || ""));
+  const bytesB = enc.encode(String(b || ""));
+  const len = Math.max(bytesA.length, bytesB.length);
+  let diff = bytesA.length ^ bytesB.length;
+  for (let i = 0; i < len; i++) {
+    const ba = i < bytesA.length ? bytesA[i] : 0;
+    const bb = i < bytesB.length ? bytesB[i] : 0;
+    diff |= ba ^ bb;
+  }
+  return diff === 0;
+}
+
+function authorizeRequest(request, env, url) {
+  const forbiddenQueryKeys = ["token", "auth", "auth_token", "api_key", "key", "access_token", "bearer"];
+  for (const param of forbiddenQueryKeys) {
+    if (url.searchParams.has(param)) {
+      return {
+        authorized: false,
+        status: 400,
+        error: "Authentication tokens must be sent via Authorization Bearer header, not URL query parameters."
+      };
+    }
+  }
+
+  const configuredToken = typeof env?.ULTRA_AUTH_TOKEN === "string" ? env.ULTRA_AUTH_TOKEN.trim() : "";
+  const devAllowUnauthenticated = String(env?.DEV_ALLOW_UNAUTHENTICATED || "false").trim().toLowerCase() === "true";
+
+  if (!configuredToken) {
+    if (devAllowUnauthenticated) {
+      return { authorized: true, mode: "dev_unauthenticated" };
+    }
+    logStructured("error", "missing_ultra_auth_token");
+    return {
+      authorized: false,
+      status: 503,
+      error: "Worker authentication is not configured (missing ULTRA_AUTH_TOKEN secret)."
+    };
+  }
+
   const authHeader = request.headers.get("Authorization") || "";
-  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-  return token.length > 0 && token === configuredToken;
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  const providedToken = match ? match[1].trim() : "";
+  if (!providedToken) {
+    return {
+      authorized: false,
+      status: 401,
+      error: "Missing Bearer token in Authorization header."
+    };
+  }
+  if (!timingSafeEqualString(providedToken, configuredToken)) {
+    return {
+      authorized: false,
+      status: 401,
+      error: "Invalid Bearer authentication token."
+    };
+  }
+  return { authorized: true, mode: "bearer" };
 }
 
 function buildSystemPrompt(language, toolsJson, screenContext) {
@@ -307,6 +395,7 @@ async function callOpenAI(env, message, history, language, toolsJson, screenCont
   const model = env.OPENAI_MODEL || "gpt-4o-mini";
   const response = await fetch("https://api.openai.com/v1/responses", {
     method: "POST",
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     headers: {
       Authorization: `Bearer ${env.OPENAI_API_KEY}`,
       "Content-Type": "application/json"
@@ -340,8 +429,11 @@ async function callOpenAI(env, message, history, language, toolsJson, screenCont
   return { provider: `openai:${model}`, rawText: text.trim() };
 }
 
-async function callGeminiRest(env, message, history, language, toolsJson, screenContext) {
-  const model = env.GEMINI_MODEL || "gemini-3.8-flash";
+async function callGeminiRest(env, message, history, language, toolsJson, screenContext, requestedModel = "") {
+  const candidateModel = typeof requestedModel === "string" ? requestedModel.trim() : "";
+  const model = ALLOWED_GEMINI_MODELS.has(candidateModel)
+    ? candidateModel
+    : (env.GEMINI_MODEL || "gemini-3.8-flash");
   const contents = [
     ...history.map((h) => ({
       role: h.role === "assistant" ? "model" : "user",
@@ -352,6 +444,7 @@ async function callGeminiRest(env, message, history, language, toolsJson, screen
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
   const response = await fetch(url, {
     method: "POST",
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: buildSystemPrompt(language, toolsJson, screenContext) }] },
@@ -362,7 +455,7 @@ async function callGeminiRest(env, message, history, language, toolsJson, screen
       }
     })
   });
-  const data = await response.json();
+  const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw new Error(data?.error?.message || `Gemini HTTP ${response.status}`);
   }
@@ -370,27 +463,44 @@ async function callGeminiRest(env, message, history, language, toolsJson, screen
   return { provider: `gemini:${model}`, rawText: text.trim() };
 }
 
+function extractJsonObjectText(rawText) {
+  const stripped = String(rawText || "")
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/```$/i, "")
+    .trim();
+  const firstBrace = stripped.indexOf("{");
+  const lastBrace = stripped.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    return stripped.slice(firstBrace, lastBrace + 1);
+  }
+  return stripped;
+}
+
 function parseModelOutput(rawText) {
   if (!rawText) {
     return { thoughtSummary: "Empty output", reply: "Please try again.", nextActionNeeded: false, toolCalls: [] };
   }
-  const cleaned = rawText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+  const candidate = extractJsonObjectText(rawText);
   try {
-    const obj = JSON.parse(cleaned);
-    return {
-      thoughtSummary: String(obj.thoughtSummary || "Gateway reasoning complete").slice(0, 400),
-      reply: String(obj.reply || "Ready.").trim(),
-      nextActionNeeded: Boolean(obj.nextActionNeeded),
-      toolCalls: normalizeAndFilterToolCalls(obj.toolCalls)
-    };
+    const obj = JSON.parse(candidate);
+    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+      return {
+        thoughtSummary: String(obj.thoughtSummary || "Gateway reasoning complete").slice(0, 400),
+        reply: String(obj.reply || obj.response || obj.message || "Ready.").trim(),
+        nextActionNeeded: Boolean(obj.nextActionNeeded),
+        toolCalls: normalizeAndFilterToolCalls(obj.toolCalls)
+      };
+    }
   } catch {
-    return {
-      thoughtSummary: "Direct conversational response",
-      reply: rawText.slice(0, 1800),
-      nextActionNeeded: false,
-      toolCalls: []
-    };
+    // Fallback to plain conversational reply below
   }
+  return {
+    thoughtSummary: "Direct conversational response",
+    reply: String(rawText).slice(0, 1800),
+    nextActionNeeded: false,
+    toolCalls: []
+  };
 }
 
 async function recordAuditSafe(env, entry) {
@@ -417,130 +527,166 @@ async function recordAuditSafe(env, entry) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const pathname = normalizePathname(url.pathname);
+    const respond = (data, status = 200, extraHeaders = {}) => reply(data, status, request, env, extraHeaders);
 
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
+      return new Response(null, { status: 204, headers: resolveCorsHeaders(request, env) });
     }
 
-    if ((url.pathname === "/health" || url.pathname === "/") && request.method === "GET") {
-      return reply({
+    if ((pathname === "/health" || pathname === "/") && request.method === "GET") {
+      const authConfigured = Boolean(typeof env?.ULTRA_AUTH_TOKEN === "string" && env.ULTRA_AUTH_TOKEN.trim());
+      const devMode = String(env?.DEV_ALLOW_UNAUTHENTICATED || "false").trim().toLowerCase() === "true";
+      const aiConfigured = Boolean(env?.AI);
+      const geminiConfigured = Boolean(typeof env?.GEMINI_API_KEY === "string" && env.GEMINI_API_KEY.trim());
+      const openaiConfigured = Boolean(typeof env?.OPENAI_API_KEY === "string" && env.OPENAI_API_KEY.trim());
+      return respond({
         ok: true,
-        service: "ULTRA AI Voice & Agent Gateway",
-        version: "2.4.0",
-        d1Configured: Boolean(env.DB),
-        kvConfigured: Boolean(env.ULTRA_KV),
+        status: "online",
+        service: "ultra-ai-voice",
+        displayName: "ULTRA AI Voice & Agent Gateway",
+        version: WORKER_VERSION,
+        workerUrl: WORKER_BASE_URL,
+        authConfigured,
+        devMode: !authConfigured && devMode,
+        aiConfigured,
+        geminiConfigured,
+        openaiConfigured,
+        d1Configured: Boolean(env?.DB),
+        kvConfigured: Boolean(env?.ULTRA_KV),
         providers: {
-          workersAi: Boolean(env.AI),
-          openai: Boolean(env.OPENAI_API_KEY),
-          gemini: Boolean(env.GEMINI_API_KEY),
-          whisper: Boolean(env.AI),
-          neuralTts: Boolean(env.GEMINI_API_KEY || env.OPENAI_API_KEY)
+          workersAi: aiConfigured,
+          openai: openaiConfigured,
+          gemini: geminiConfigured,
+          whisper: aiConfigured || geminiConfigured,
+          neuralTts: geminiConfigured || openaiConfigured
         }
       });
     }
 
-    if (!isAuthorized(request, env)) {
-      return reply({ ok: false, error: "Unauthorized gateway request" }, 401);
+    const auth = authorizeRequest(request, env, url);
+    if (!auth.authorized) {
+      return respond({ ok: false, error: auth.error }, auth.status || 401);
     }
 
-    if (url.pathname === "/api/tools" && request.method === "GET") {
-      return reply({ ok: true, tools: TOOL_SCHEMAS });
+    if (pathname === "/api/tools" && request.method === "GET") {
+      return respond({ ok: true, tools: TOOL_SCHEMAS });
     }
 
-    if (url.pathname === "/api/tools/validate" && request.method === "POST") {
+    if (pathname === "/api/tools/validate" && request.method === "POST") {
       let body;
       try {
         body = await request.json();
       } catch {
-        return reply({ ok: false, error: "Invalid JSON body" }, 400);
+        return respond({ ok: false, error: "Invalid JSON body" }, 400);
       }
       const res = validateToolCall(String(body.toolId || "").trim(), body.args || {});
-      return reply({ ok: true, ...res }, res.valid ? 200 : 422);
+      return respond({ ok: true, ...res }, res.valid ? 200 : 422);
     }
 
-    if (url.pathname === "/api/tasks" && request.method === "GET") {
-      if (!env.DB) return reply({ ok: false, error: "D1 database (DB) is not bound" }, 503);
-      const userId = url.searchParams.get("userId") || "default";
-      const rows = await env.DB.prepare(
-        "SELECT id, user_id, title, status, tool_id, created_at, updated_at FROM tasks WHERE user_id = ?1 ORDER BY updated_at DESC LIMIT 50"
-      )
-        .bind(userId)
-        .all();
-      return reply({ ok: true, tasks: rows.results || [] });
+    if (pathname === "/api/tasks" && request.method === "GET") {
+      if (!env.DB) return respond({ ok: false, error: "D1 database (DB) is not bound" }, 503);
+      try {
+        const userId = url.searchParams.get("userId") || "default";
+        const rows = await env.DB.prepare(
+          "SELECT id, user_id, title, status, tool_id, created_at, updated_at FROM tasks WHERE user_id = ?1 ORDER BY updated_at DESC LIMIT 50"
+        )
+          .bind(userId)
+          .all();
+        return respond({ ok: true, tasks: rows.results || [] });
+      } catch (err) {
+        logStructured("error", "d1_tasks_read_failed", { message: err?.message || "d1 error" });
+        return respond({ ok: false, error: "Database query failed" }, 500);
+      }
     }
 
-    if (url.pathname === "/api/tasks" && request.method === "POST") {
-      if (!env.DB) return reply({ ok: false, error: "D1 database (DB) is not bound" }, 503);
+    if (pathname === "/api/tasks" && request.method === "POST") {
+      if (!env.DB) return respond({ ok: false, error: "D1 database (DB) is not bound" }, 503);
       let body;
       try {
         body = await request.json();
       } catch {
-        return reply({ ok: false, error: "Invalid JSON body" }, 400);
+        return respond({ ok: false, error: "Invalid JSON body" }, 400);
       }
       const title = String(body.title || "").trim();
-      if (!title) return reply({ ok: false, error: "Task title is required" }, 400);
-      const now = Date.now();
-      const id = crypto.randomUUID();
-      await env.DB.prepare(
-        "INSERT INTO tasks (id, user_id, title, status, tool_id, payload_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
-      )
-        .bind(
-          id,
-          String(body.userId || "default"),
-          title.slice(0, 200),
-          String(body.status || "PENDING"),
-          String(body.toolId || ""),
-          JSON.stringify(body.payload || {}).slice(0, 2000),
-          now,
-          now
+      if (!title) return respond({ ok: false, error: "Task title is required" }, 400);
+      try {
+        const now = Date.now();
+        const id = crypto.randomUUID();
+        await env.DB.prepare(
+          "INSERT INTO tasks (id, user_id, title, status, tool_id, payload_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
         )
-        .run();
-      return reply({ ok: true, id, status: "PENDING" }, 201);
+          .bind(
+            id,
+            String(body.userId || "default"),
+            title.slice(0, 200),
+            String(body.status || "PENDING"),
+            String(body.toolId || ""),
+            JSON.stringify(body.payload || {}).slice(0, 2000),
+            now,
+            now
+          )
+          .run();
+        return respond({ ok: true, id, status: "PENDING" }, 201);
+      } catch (err) {
+        logStructured("error", "d1_tasks_insert_failed", { message: err?.message || "d1 error" });
+        return respond({ ok: false, error: "Failed to persist task" }, 500);
+      }
     }
 
-    if (url.pathname.startsWith("/api/tasks/") && request.method === "PATCH") {
-      if (!env.DB) return reply({ ok: false, error: "D1 database (DB) is not bound" }, 503);
-      const taskId = url.pathname.slice("/api/tasks/".length).trim();
-      if (!taskId) return reply({ ok: false, error: "Task id is required" }, 400);
+    if (pathname.startsWith("/api/tasks/") && request.method === "PATCH") {
+      if (!env.DB) return respond({ ok: false, error: "D1 database (DB) is not bound" }, 503);
+      const taskId = pathname.slice("/api/tasks/".length).trim();
+      if (!taskId) return respond({ ok: false, error: "Task id is required" }, 400);
       let body;
       try {
         body = await request.json();
       } catch {
-        return reply({ ok: false, error: "Invalid JSON body" }, 400);
+        return respond({ ok: false, error: "Invalid JSON body" }, 400);
       }
       const nextStatus = String(body.status || "COMPLETED").toUpperCase();
       if (!["PENDING", "RUNNING", "COMPLETED", "FAILED", "CANCELLED"].includes(nextStatus)) {
-        return reply({ ok: false, error: "Invalid task status" }, 422);
+        return respond({ ok: false, error: "Invalid task status" }, 422);
       }
-      const res = await env.DB.prepare(
-        "UPDATE tasks SET status = ?1, updated_at = ?2 WHERE id = ?3"
-      )
-        .bind(nextStatus, Date.now(), taskId)
-        .run();
-      if ((res.meta?.changes || 0) === 0) {
-        return reply({ ok: false, error: "Task not found" }, 404);
+      try {
+        const res = await env.DB.prepare(
+          "UPDATE tasks SET status = ?1, updated_at = ?2 WHERE id = ?3"
+        )
+          .bind(nextStatus, Date.now(), taskId)
+          .run();
+        if ((res.meta?.changes || 0) === 0) {
+          return respond({ ok: false, error: "Task not found" }, 404);
+        }
+        return respond({ ok: true, id: taskId, status: nextStatus });
+      } catch (err) {
+        logStructured("error", "d1_tasks_update_failed", { message: err?.message || "d1 error" });
+        return respond({ ok: false, error: "Failed to update task" }, 500);
       }
-      return reply({ ok: true, id: taskId, status: nextStatus });
     }
 
-    if (url.pathname === "/api/audit" && request.method === "GET") {
-      if (!env.DB) return reply({ ok: false, error: "D1 database (DB) is not bound" }, 503);
-      const userId = url.searchParams.get("userId") || "device";
-      const rows = await env.DB.prepare(
-        "SELECT id, user_id, tool_id, risk_level, status, summary, created_at FROM audit_logs WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 50"
-      )
-        .bind(userId)
-        .all();
-      return reply({ ok: true, logs: rows.results || [] });
+    if (pathname === "/api/audit" && request.method === "GET") {
+      if (!env.DB) return respond({ ok: false, error: "D1 database (DB) is not bound" }, 503);
+      try {
+        const userId = url.searchParams.get("userId") || "device";
+        const rows = await env.DB.prepare(
+          "SELECT id, user_id, tool_id, risk_level, status, summary, created_at FROM audit_logs WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 50"
+        )
+          .bind(userId)
+          .all();
+        return respond({ ok: true, logs: rows.results || [] });
+      } catch (err) {
+        logStructured("error", "d1_audit_read_failed", { message: err?.message || "d1 error" });
+        return respond({ ok: false, error: "Failed to query audit logs" }, 500);
+      }
     }
 
-    if (url.pathname === "/api/audit" && request.method === "POST") {
-      if (!env.DB) return reply({ ok: false, error: "D1 database (DB) is not bound" }, 503);
+    if (pathname === "/api/audit" && request.method === "POST") {
+      if (!env.DB) return respond({ ok: false, error: "D1 database (DB) is not bound" }, 503);
       let body;
       try {
         body = await request.json();
       } catch {
-        return reply({ ok: false, error: "Invalid JSON body" }, 400);
+        return respond({ ok: false, error: "Invalid JSON body" }, 400);
       }
       await recordAuditSafe(env, {
         userId: "anonymous",
@@ -549,44 +695,47 @@ export default {
         status: String(body.status || "OK").slice(0, 24),
         summary: "metadata_only"
       });
-      return reply({ ok: true }, 201);
+      return respond({ ok: true }, 201);
     }
 
-    if (url.pathname === "/api/transcribe" && request.method === "POST") {
+    if (pathname === "/api/transcribe" && request.method === "POST") {
       const rate = await checkRateLimit(request, env);
+      const rateHeaders = rate.remaining !== null ? { "X-RateLimit-Remaining": String(rate.remaining) } : {};
       if (!rate.allowed) {
-        return reply({ ok: false, error: "Rate limit exceeded. Retry in a minute.", limit: rate.limit }, 429);
+        return respond({ ok: false, error: "Rate limit exceeded. Retry in a minute.", limit: rate.limit }, 429, rateHeaders);
       }
       if (!env.AI && !env.GEMINI_API_KEY) {
-        return reply({
+        return respond({
           ok: false,
           error: "Configure Cloudflare Workers AI [ai] binding or GEMINI_API_KEY for /api/transcribe."
-        }, 503);
+        }, 503, rateHeaders);
       }
       let body;
       try {
         body = await request.json();
       } catch {
-        return reply({ ok: false, error: "Invalid JSON body" }, 400);
+        return respond({ ok: false, error: "Invalid JSON body" }, 400, rateHeaders);
       }
-      const audioBase64 = String(body.audioBase64 || "").trim();
+      const rawB64 = String(body.audioBase64 || "").replace(/^data:[^;]+;base64,/i, "").trim();
       const mimeType = String(body.mimeType || "audio/wav").trim();
       const languageHint = String(body.language || "Auto").slice(0, 40);
-      if (!audioBase64 || audioBase64.length > 6_000_000) {
-        return reply({ ok: false, error: "Invalid or oversized audio payload" }, 400);
+      if (!rawB64 || rawB64.length > 6_000_000) {
+        return respond({ ok: false, error: "Invalid or oversized audio payload" }, 400, rateHeaders);
       }
-      try {
-        if (env.GEMINI_API_KEY) {
+
+      if (env.GEMINI_API_KEY) {
+        try {
           const model = env.GEMINI_TRANSCRIBE_MODEL || "gemini-3.5-flash-lite";
           const gUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
           const res = await fetch(gUrl, {
             method: "POST",
+            signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               contents: [{
                 role: "user",
                 parts: [
-                  { inlineData: { mimeType, data: audioBase64 } },
+                  { inlineData: { mimeType, data: rawB64 } },
                   {
                     text: `Transcribe verbatim in spoken script (English, Bengali, Hindi, or mixed). Language hint: ${languageHint}. Return JSON only: {"transcript":"...","detectedLanguage":"bn|hi|en|mixed"}`
                   }
@@ -595,67 +744,85 @@ export default {
               generationConfig: { responseMimeType: "application/json", maxOutputTokens: 300 }
             })
           });
-          const data = await res.json();
+          const data = await res.json().catch(() => ({}));
           if (res.ok) {
             const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-            const parsed = JSON.parse(rawText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim());
-            return reply({
+            const parsed = JSON.parse(extractJsonObjectText(rawText));
+            return respond({
               ok: true,
               provider: `gemini:${model}`,
               transcript: String(parsed.transcript || "").trim(),
               detectedLanguage: String(parsed.detectedLanguage || "en").trim()
-            });
+            }, 200, rateHeaders);
           }
+          logStructured("warn", "gemini_transcribe_http_error", { status: res.status });
+        } catch (err) {
+          logStructured("warn", "gemini_transcribe_failed", { message: err?.message || "unknown" });
         }
-        if (env.AI) {
-          const binaryStr = atob(audioBase64);
-          const bytes = new Array(binaryStr.length);
+      }
+
+      if (env.AI) {
+        let bytes;
+        try {
+          const binaryStr = atob(rawB64);
+          bytes = new Array(binaryStr.length);
           for (let i = 0; i < binaryStr.length; i++) {
             bytes[i] = binaryStr.charCodeAt(i);
           }
+        } catch {
+          return respond({ ok: false, error: "Invalid base64 audio payload" }, 400, rateHeaders);
+        }
+        try {
           const whisperRes = await env.AI.run("@cf/openai/whisper", { audio: bytes });
           const text = String(whisperRes?.text || "").trim();
           const detectedLanguage = /[\u0980-\u09FF]/.test(text) ? "bn" : (/[\u0900-\u097F]/.test(text) ? "hi" : "en");
-          return reply({
+          return respond({
             ok: true,
             provider: "cloudflare-ai:@cf/openai/whisper",
             transcript: text,
             detectedLanguage
-          });
+          }, 200, rateHeaders);
+        } catch (err) {
+          logStructured("warn", "whisper_transcribe_failed", { message: err?.message || "unknown" });
+          return respond({
+            ok: false,
+            error: "Audio transcription failed",
+            detail: String(err?.message || "").slice(0, 200)
+          }, 502, rateHeaders);
         }
-        return reply({ ok: false, error: "Audio transcription failed" }, 502);
-      } catch (err) {
-        logStructured("warn", "transcribe_failed", { message: err?.message || "unknown" });
-        return reply({ ok: false, error: "Audio transcription error", detail: String(err?.message || "").slice(0, 200) }, 502);
       }
+
+      return respond({ ok: false, error: "Audio transcription unavailable" }, 502, rateHeaders);
     }
 
-    if (url.pathname === "/api/tts" && request.method === "POST") {
+    if (pathname === "/api/tts" && request.method === "POST") {
       const rate = await checkRateLimit(request, env);
+      const rateHeaders = rate.remaining !== null ? { "X-RateLimit-Remaining": String(rate.remaining) } : {};
       if (!rate.allowed) {
-        return reply({ ok: false, error: "Rate limit exceeded. Retry in a minute.", limit: rate.limit }, 429);
+        return respond({ ok: false, error: "Rate limit exceeded. Retry in a minute.", limit: rate.limit }, 429, rateHeaders);
       }
       if (!env.GEMINI_API_KEY && !env.OPENAI_API_KEY) {
-        return reply({ ok: false, fallback: true, error: "Neural TTS requires GEMINI_API_KEY or OPENAI_API_KEY on Worker." }, 503);
+        return respond({ ok: false, fallback: true, error: "Neural TTS requires GEMINI_API_KEY or OPENAI_API_KEY on Worker." }, 503, rateHeaders);
       }
       let body;
       try {
         body = await request.json();
       } catch {
-        return reply({ ok: false, error: "Invalid JSON body" }, 400);
+        return respond({ ok: false, error: "Invalid JSON body" }, 400, rateHeaders);
       }
       const text = String(body.text || "").trim().slice(0, 900);
-      if (!text) return reply({ ok: false, error: "Empty TTS text" }, 400);
+      if (!text) return respond({ ok: false, error: "Empty TTS text" }, 400, rateHeaders);
       const gender = String(body.gender || "FEMALE").toUpperCase();
       const languageHint = String(body.language || "Auto").slice(0, 40);
 
-      try {
-        if (env.GEMINI_API_KEY) {
+      if (env.GEMINI_API_KEY) {
+        try {
           const ttsModel = env.GEMINI_TTS_MODEL || "gemini-3.1-flash-tts-preview";
           const voiceName = gender === "MALE" ? "Puck" : "Sulafat";
           const gUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(ttsModel)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
           const res = await fetch(gUrl, {
             method: "POST",
+            signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               contents: [{
@@ -674,24 +841,31 @@ export default {
               }
             })
           });
-          const data = await res.json();
+          const data = await res.json().catch(() => ({}));
           if (res.ok) {
             const parts = data?.candidates?.[0]?.content?.parts || [];
             const audioPart = parts.find((p) => p?.inlineData?.data);
             if (audioPart?.inlineData?.data) {
-              return reply({
+              return respond({
                 ok: true,
                 provider: `gemini:${ttsModel}`,
                 sampleRate: 24000,
                 audioBase64: audioPart.inlineData.data
-              });
+              }, 200, rateHeaders);
             }
           }
+          logStructured("warn", "gemini_tts_http_error", { status: res.status });
+        } catch (err) {
+          logStructured("warn", "gemini_tts_failed", { message: err?.message || "unknown" });
         }
-        if (env.OPENAI_API_KEY) {
+      }
+
+      if (env.OPENAI_API_KEY) {
+        try {
           const oaiVoice = gender === "MALE" ? "onyx" : "nova";
           const res = await fetch("https://api.openai.com/v1/audio/speech", {
             method: "POST",
+            signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
             headers: {
               Authorization: `Bearer ${env.OPENAI_API_KEY}`,
               "Content-Type": "application/json"
@@ -710,50 +884,53 @@ export default {
             for (let i = 0; i < buf.length; i += chunk) {
               bin += String.fromCharCode(...buf.subarray(i, i + chunk));
             }
-            return reply({
+            return respond({
               ok: true,
               provider: "openai:tts-1",
               sampleRate: 24000,
               audioBase64: btoa(bin)
-            });
+            }, 200, rateHeaders);
           }
+          logStructured("warn", "openai_tts_http_error", { status: res.status });
+        } catch (err) {
+          logStructured("warn", "openai_tts_failed", { message: err?.message || "unknown" });
         }
-        return reply({ ok: false, fallback: true, error: "Neural TTS unavailable" }, 502);
-      } catch (err) {
-        logStructured("warn", "tts_failed", { message: err?.message || "unknown" });
-        return reply({ ok: false, fallback: true, error: "Neural TTS error" }, 502);
       }
+
+      return respond({ ok: false, fallback: true, error: "Neural TTS unavailable" }, 502, rateHeaders);
     }
 
-    if ((url.pathname !== "/api/voice" && url.pathname !== "/") || request.method !== "POST") {
-      return reply({ ok: false, error: "Not found" }, 404);
+    if ((pathname !== "/api/voice" && pathname !== "/") || request.method !== "POST") {
+      return respond({ ok: false, error: "Not found" }, 404);
     }
 
     const rate = await checkRateLimit(request, env);
+    const rateHeaders = rate.remaining !== null ? { "X-RateLimit-Remaining": String(rate.remaining) } : {};
     if (!rate.allowed) {
-      return reply({ ok: false, error: "Rate limit exceeded. Retry in a minute.", limit: rate.limit }, 429);
+      return respond({ ok: false, error: "Rate limit exceeded. Retry in a minute.", limit: rate.limit }, 429, rateHeaders);
     }
 
     if (!env.AI && !env.OPENAI_API_KEY && !env.GEMINI_API_KEY) {
       logStructured("error", "missing_ai_providers");
-      return reply({
+      return respond({
         ok: false,
         error: "Configure Cloudflare Workers AI [ai] binding or GEMINI_API_KEY/OPENAI_API_KEY secret."
-      }, 503);
+      }, 503, rateHeaders);
     }
 
     let data;
     try {
       data = await request.json();
     } catch {
-      return reply({ ok: false, error: "Invalid JSON" }, 400);
+      return respond({ ok: false, error: "Invalid JSON" }, 400, rateHeaders);
     }
 
-    const message = String(data.message || "").trim();
-    if (!message) return reply({ ok: false, error: "Message is empty" }, 400);
-    if (message.length > 4000) return reply({ ok: false, error: "Message too long" }, 413);
+    const message = String(data.message || data.prompt || "").trim();
+    if (!message) return respond({ ok: false, error: "Message is empty" }, 400, rateHeaders);
+    if (message.length > 4000) return respond({ ok: false, error: "Message too long" }, 413, rateHeaders);
 
     const language = String(data.language || "English").slice(0, 40);
+    const requestedModel = typeof data.model === "string" ? data.model.trim() : "";
     const history = Array.isArray(data.history)
       ? data.history
           .slice(-10)
@@ -765,20 +942,20 @@ export default {
       : [];
 
     const preferred = String(data.provider || env.DEFAULT_PROVIDER || "auto").toLowerCase();
-    const attempts = [];
-    if (preferred === "cloudflare") {
-      if (env.AI) attempts.push("workersai");
-      if (env.GEMINI_API_KEY) attempts.push("gemini");
-      if (env.OPENAI_API_KEY) attempts.push("openai");
-    } else if (preferred === "openai") {
-      if (env.OPENAI_API_KEY) attempts.push("openai");
-      if (env.GEMINI_API_KEY) attempts.push("gemini");
-      if (env.AI) attempts.push("workersai");
-    } else {
-      if (env.GEMINI_API_KEY) attempts.push("gemini");
-      if (env.OPENAI_API_KEY) attempts.push("openai");
-      if (env.AI) attempts.push("workersai");
-    }
+    const orderMap = {
+      cloudflare: ["workersai", "gemini", "openai"],
+      workersai: ["workersai", "gemini", "openai"],
+      openai: ["openai", "gemini", "workersai"],
+      gemini: ["gemini", "openai", "workersai"],
+      auto: ["gemini", "openai", "workersai"]
+    };
+    const desiredOrder = orderMap[preferred] || orderMap.auto;
+    const available = {
+      gemini: Boolean(env.GEMINI_API_KEY),
+      openai: Boolean(env.OPENAI_API_KEY),
+      workersai: Boolean(env.AI)
+    };
+    const attempts = desiredOrder.filter((p) => available[p]);
 
     const toolsJson = typeof data.tools === "string" ? data.tools : JSON.stringify(data.tools || []);
     const screenContext = typeof data.screenContext === "string" ? data.screenContext : "";
@@ -787,12 +964,12 @@ export default {
     for (const provider of attempts) {
       try {
         const result = provider === "gemini"
-          ? await callGeminiRest(env, message, history, language, toolsJson, screenContext)
+          ? await callGeminiRest(env, message, history, language, toolsJson, screenContext, requestedModel)
           : provider === "openai"
             ? await callOpenAI(env, message, history, language, toolsJson, screenContext)
             : await callWorkersAI(env, message, history, language, toolsJson, screenContext);
         const decision = parseModelOutput(result.rawText);
-        return reply({
+        return respond({
           ok: true,
           provider: result.provider,
           reply: decision.reply,
@@ -800,7 +977,7 @@ export default {
           nextActionNeeded: decision.nextActionNeeded,
           toolCalls: decision.toolCalls,
           rateRemaining: rate.remaining
-        });
+        }, 200, rateHeaders);
       } catch (err) {
         lastError = err;
         logStructured("warn", "provider_attempt_failed", {
@@ -811,10 +988,10 @@ export default {
     }
 
     logStructured("error", "all_providers_failed", { message: lastError?.message || "unknown" });
-    return reply({
+    return respond({
       ok: false,
       error: "AI provider request failed",
       detail: String(lastError?.message || "Unknown error").slice(0, 300)
-    }, 502);
+    }, 502, rateHeaders);
   }
 };

@@ -344,7 +344,7 @@ fun VoiceScreen(
                 }
 
                 Text(
-                    text = "Online mode captures silent VAD audio (no recognizer chimes) with Gemini multimodal BN/HI/EN code-switching and sentence-streaming Neural TTS. External paid Realtime Voice APIs are not active without a configured key.",
+                    text = "Online mode captures silent VAD audio (no recognizer chimes) with multilingual BN/HI/EN code-switching and Neural TTS via Firebase AI Logic with automatic Cloudflare Worker gateway routing.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

@@ -63,7 +63,21 @@ jobs:
             exit 1
           fi
 
+          if grep -qE 'REPLACE_WITH_REAL_D1_DATABASE_ID|<your-d1-database-id>' wrangler.toml; then
+            echo "::error::wrangler.toml still has a placeholder D1 database_id. Run 'npx wrangler d1 create ultra_ai_db' and replace REPLACE_WITH_REAL_D1_DATABASE_ID before deploying."
+            exit 1
+          fi
+
           echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Apply ULTRA AI D1 migrations
+        if: github.event_name != 'pull_request' && steps.cf_auth.outputs.ready == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: "3"
+          command: d1 migrations apply ultra_ai_db --remote
 
       - name: Deploy ultra-ai-voice via Wrangler
         if: github.event_name != 'pull_request' && steps.cf_auth.outputs.ready == 'true'

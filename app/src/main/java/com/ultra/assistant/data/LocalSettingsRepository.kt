@@ -238,6 +238,10 @@ class LocalSettingsRepository(context: Context) {
 
     fun encryptLongTermMemory(): Boolean = prefs.getBoolean("encrypt_long_term_memory", true)
 
+    fun cloudSyncEnabled(): Boolean = prefs.getBoolean("cloud_sync_enabled", false)
+
+    fun encryptCloudMemory(): Boolean = prefs.getBoolean("encrypt_cloud_memory", false)
+
     fun memoryTtlDays(): Int = prefs.getInt("memory_ttl_days", 30).coerceIn(1, 365)
 
     fun operatingMode(): AiOperatingMode =
@@ -275,10 +279,7 @@ class LocalSettingsRepository(context: Context) {
     suspend fun updateSettings(transform: (UltraSettings) -> UltraSettings) {
         appContext.ultraDataStore.edit { data ->
             val current = parseSettings(data)
-            val next = transform(current).copy(
-                cloudSyncEnabled = false,
-                encryptCloudMemory = false
-            )
+            val next = transform(current)
             val cleanName = next.userDisplayName.trim().take(60)
             val cleanAssistantName = next.assistantName.trim().take(30).ifBlank { "ULTRA AI" }
             val normalizedWorker = UltraSettings.normalizeWorkerEndpoint(next.workerEndpoint)
@@ -308,8 +309,8 @@ class LocalSettingsRepository(context: Context) {
             data[KEY_LONG_TERM_MEMORY] = next.longTermMemoryEnabled
             data[KEY_ENCRYPT_LONG_TERM] = next.encryptLongTermMemory
             data[KEY_AUTO_RESEARCH_CITATIONS] = next.autoResearchCitations
-            data[KEY_CLOUD_SYNC] = false
-            data[KEY_ENCRYPT_CLOUD] = false
+            data[KEY_CLOUD_SYNC] = next.cloudSyncEnabled
+            data[KEY_ENCRYPT_CLOUD] = next.encryptCloudMemory
             data[KEY_MEMORY_TTL_DAYS] = next.memoryTtlDays.coerceIn(1, 365)
             data[KEY_ALLOW_NOTIF_CTX] = next.allowNotificationContext
             data[KEY_REQUIRE_SMS_CONFIRM] = next.requireSmsConfirmation
@@ -337,6 +338,8 @@ class LocalSettingsRepository(context: Context) {
                 .putBoolean("ambient_edge_glow", next.ambientEdgeGlowEnabled)
                 .putBoolean("long_term_memory_enabled", next.longTermMemoryEnabled)
                 .putBoolean("encrypt_long_term_memory", next.encryptLongTermMemory)
+                .putBoolean("cloud_sync_enabled", next.cloudSyncEnabled)
+                .putBoolean("encrypt_cloud_memory", next.encryptCloudMemory)
                 .putInt("memory_ttl_days", next.memoryTtlDays.coerceIn(1, 365))
                 .putBoolean("battery_conscious_listening", next.batteryConsciousListening)
                 .apply()
@@ -384,8 +387,8 @@ class LocalSettingsRepository(context: Context) {
             longTermMemoryEnabled = data[KEY_LONG_TERM_MEMORY] ?: longTermMemoryEnabled(),
             encryptLongTermMemory = data[KEY_ENCRYPT_LONG_TERM] ?: encryptLongTermMemory(),
             autoResearchCitations = data[KEY_AUTO_RESEARCH_CITATIONS] ?: true,
-            cloudSyncEnabled = false,
-            encryptCloudMemory = false,
+            cloudSyncEnabled = data[KEY_CLOUD_SYNC] ?: cloudSyncEnabled(),
+            encryptCloudMemory = data[KEY_ENCRYPT_CLOUD] ?: encryptCloudMemory(),
             memoryTtlDays = (data[KEY_MEMORY_TTL_DAYS] ?: memoryTtlDays()).coerceIn(1, 365),
             allowNotificationContext = data[KEY_ALLOW_NOTIF_CTX] ?: false,
             requireSmsConfirmation = data[KEY_REQUIRE_SMS_CONFIRM] ?: true,

@@ -1,12 +1,71 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import worker from "../src/index.js";
+
+const TEST_FIREBASE_PROJECT_ID = "gen-lang-client-0969619410";
+const FIREBASE_JWKS_URL = "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+
+function toBase64Url(input) {
+  const bytes = typeof input === "string"
+    ? new TextEncoder().encode(input)
+    : (input instanceof Uint8Array ? input : new Uint8Array(input));
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+async function createTestRsaJwksFixture(kid = "test-kid-1") {
+  const keyPair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256"
+    },
+    true,
+    ["sign", "verify"]
+  );
+  const publicJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+  const jwkWithKid = { ...publicJwk, kid, alg: "RS256", use: "sig" };
+
+  async function signFirebaseJwt(sub, overrides = {}) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const header = { alg: "RS256", typ: "JWT", kid };
+    const payload = {
+      iss: `https://securetoken.google.com/${TEST_FIREBASE_PROJECT_ID}`,
+      aud: TEST_FIREBASE_PROJECT_ID,
+      auth_time: nowSec - 60,
+      user_id: sub,
+      sub,
+      iat: nowSec - 60,
+      exp: nowSec + 3600,
+      ...overrides
+    };
+    const encodedHeader = toBase64Url(JSON.stringify(header));
+    const encodedPayload = toBase64Url(JSON.stringify(payload));
+    const signingInput = new TextEncoder().encode(`${encodedHeader}.${encodedPayload}`);
+    const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", keyPair.privateKey, signingInput);
+    return `${encodedHeader}.${encodedPayload}.${toBase64Url(sig)}`;
+  }
+
+  return {
+    jwksResponse: () => new Response(JSON.stringify({ keys: [jwkWithKid] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    }),
+    signFirebaseJwt
+  };
+}
 
 function makeBaseEnv(overrides = {}) {
   return {
     ULTRA_AUTH_TOKEN: "test-secret-token-123",
     DEV_ALLOW_UNAUTHENTICATED: "false",
     DEFAULT_PROVIDER: "auto",
+    FIREBASE_PROJECT_ID: TEST_FIREBASE_PROJECT_ID,
     GEMINI_MODEL: "gemini-3.8-flash",
     GEMINI_TTS_MODEL: "gemini-3.8-flash-tts",
     OPENAI_MODEL: "gpt-4o-mini",
@@ -20,16 +79,27 @@ function makeFakeD1() {
   const memoryRows = [];
   const automationRows = [];
   const auditRows = [];
+  const researchRows = [];
+  const taskRows = [];
   return {
     memoryRows,
     automationRows,
     auditRows,
+    researchRows,
+    taskRows,
     prepare(sql) {
       let bindings = [];
       return {
         bind(...args) {
           bindings = args;
           return this;
+        },
+        async first() {
+          if (sql.includes("SELECT user_id FROM memory_snapshots WHERE id = ?1")) {
+            const row = memoryRows.find((r) => r.id === bindings[0]);
+            return row ? { user_id: row.user_id } : null;
+          }
+          return null;
         },
         async run() {
           if (sql.includes("INSERT INTO audit_logs")) {
@@ -44,8 +114,36 @@ function makeFakeD1() {
             });
             return { meta: { changes: 1 } };
           }
+          if (sql.includes("INSERT INTO research_logs")) {
+            researchRows.push({
+              id: bindings[0],
+              user_id: bindings[1],
+              mode: bindings[2],
+              query_topic: bindings[3],
+              source_count: bindings[4],
+              provider: bindings[5],
+              created_at: bindings[6]
+            });
+            return { meta: { changes: 1 } };
+          }
+          if (sql.includes("INSERT INTO tasks")) {
+            taskRows.push({
+              id: bindings[0],
+              user_id: bindings[1],
+              title: bindings[2],
+              status: bindings[3],
+              tool_id: bindings[4],
+              payload_json: bindings[5],
+              created_at: bindings[6],
+              updated_at: bindings[7]
+            });
+            return { meta: { changes: 1 } };
+          }
           if (sql.includes("INSERT INTO memory_snapshots")) {
             const idx = memoryRows.findIndex((r) => r.id === bindings[0]);
+            if (idx >= 0 && memoryRows[idx].user_id !== bindings[1]) {
+              return { meta: { changes: 0 } };
+            }
             const row = {
               id: bindings[0],
               user_id: bindings[1],
@@ -61,9 +159,20 @@ function makeFakeD1() {
           }
           if (sql.includes("DELETE FROM memory_snapshots")) {
             const before = memoryRows.length;
-            if (sql.includes("id = ?1")) {
+            if (sql.includes("WHERE id = ?1")) {
               const idx = memoryRows.findIndex((r) => r.id === bindings[0] && r.user_id === bindings[1]);
               if (idx >= 0) memoryRows.splice(idx, 1);
+            } else if (sql.includes("title LIKE ?2")) {
+              const likeRaw = String(bindings[1] || "").replace(/%/g, "").toLowerCase();
+              for (let i = memoryRows.length - 1; i >= 0; i--) {
+                const r = memoryRows[i];
+                if (
+                  r.user_id === bindings[0] &&
+                  (r.title.toLowerCase().includes(likeRaw) || r.content_redacted.toLowerCase().includes(likeRaw))
+                ) {
+                  memoryRows.splice(i, 1);
+                }
+              }
             } else {
               for (let i = memoryRows.length - 1; i >= 0; i--) {
                 if (memoryRows[i].user_id === bindings[0]) memoryRows.splice(i, 1);
@@ -105,9 +214,12 @@ function makeFakeD1() {
         async all() {
           if (sql.includes("FROM memory_snapshots")) {
             const userId = bindings[0];
-            const likeRaw = String(bindings[2] || "%%").replace(/%/g, "").toLowerCase();
+            const nowMs = Number(bindings[1] || Date.now());
+            const hasLike = bindings.length >= 3;
+            const likeRaw = hasLike ? String(bindings[2] || "%%").replace(/%/g, "").toLowerCase() : "";
             const results = memoryRows.filter((r) => {
               if (r.user_id !== userId) return false;
+              if (r.expires_at && r.expires_at !== 0 && r.expires_at <= nowMs) return false;
               if (!likeRaw) return true;
               return (
                 r.title.toLowerCase().includes(likeRaw) ||
@@ -150,9 +262,10 @@ function buildSampleWavBytes(pcmPayloadBytes = 32, sampleRate = 24000) {
   return btoa(String.fromCharCode(...bytes));
 }
 
-test("GET / and GET /health report version 3.2.0, availableProviders, zero secrets, and provider status", async () => {
+test("GET / and GET /health report version 3.2.0, availableProviders, zero secrets, and cloudMemoryReady status", async () => {
   const env = makeBaseEnv({
     AI: { run: async () => ({ response: "{}" }) },
+    DB: makeFakeD1(),
     GEMINI_API_KEY: "gem-test-secret",
     OPENAI_API_KEY: "oai-test-secret"
   });
@@ -168,6 +281,9 @@ test("GET / and GET /health report version 3.2.0, availableProviders, zero secre
   assert.equal(rootJson.workersAiConfigured, true);
   assert.equal(rootJson.geminiConfigured, true);
   assert.equal(rootJson.openaiConfigured, true);
+  assert.equal(rootJson.d1Configured, true);
+  assert.equal(rootJson.firebaseProjectConfigured, true);
+  assert.equal(rootJson.cloudMemoryReady, true);
   assert.deepEqual(rootJson.availableProviders, ["gemini", "openai", "workers_ai"]);
 
   const healthRes = await worker.fetch(new Request("https://ultra-ai-voice.ultraloader.workers.dev/health"), env);
@@ -176,6 +292,7 @@ test("GET / and GET /health report version 3.2.0, availableProviders, zero secre
   const healthJson = JSON.parse(healthRaw);
   assert.equal(healthJson.status, "online");
   assert.equal(healthJson.authConfigured, true);
+  assert.equal(healthJson.cloudMemoryReady, true);
   assert.ok(!healthRaw.includes("test-secret-token-123"));
   assert.ok(!healthRaw.includes("gem-test-secret"));
   assert.ok(!healthRaw.includes("oai-test-secret"));
@@ -218,6 +335,8 @@ test("GET /api/status returns authenticated capability matrix", async () => {
   assert.deepEqual(json.availableProviders, ["gemini"]);
   assert.equal(json.models.geminiTts, "gemini-3.8-flash-tts");
   assert.equal(json.bindings.d1Database, true);
+  assert.equal(json.bindings.firebaseProjectConfigured, true);
+  assert.equal(json.bindings.cloudMemoryReady, true);
   assert.ok(json.endpoints.includes("/api/memory"));
   assert.ok(json.endpoints.includes("/api/awareness"));
   assert.ok(json.endpoints.includes("/api/automation"));
@@ -477,95 +596,462 @@ test("POST /api/tts uses gemini-3.8-flash-tts, strips RIFF WAV headers cleanly, 
   }
 });
 
-test("POST /api/memory, /api/awareness, /api/automation, and /api/execute enforce privacy, validation, and risk gates", async () => {
-  const db = makeFakeD1();
-  const env = makeBaseEnv({ DB: db });
-  const headers = {
-    Authorization: "Bearer test-secret-token-123",
-    "Content-Type": "application/json"
+test("POST /api/memory enforces Firebase Auth UID isolation, cross-user ownership lock, PrivacyGuard, and encryption metadata", async () => {
+  const realFetch = globalThis.fetch;
+  const fixture = await createTestRsaJwksFixture();
+  try {
+    globalThis.fetch = async (url) => {
+      if (String(url) === FIREBASE_JWKS_URL) {
+        return fixture.jwksResponse();
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const db = makeFakeD1();
+    const env = makeBaseEnv({ DB: db });
+    const baseHeaders = {
+      Authorization: "Bearer test-secret-token-123",
+      "Content-Type": "application/json"
+    };
+
+    // 1. Missing FIREBASE_PROJECT_ID -> 503
+    const noProjectRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
+        method: "POST",
+        headers: baseHeaders,
+        body: JSON.stringify({ operation: "list" })
+      }),
+      makeBaseEnv({ DB: db, FIREBASE_PROJECT_ID: "" })
+    );
+    assert.equal(noProjectRes.status, 503);
+
+    // 2. Missing X-Firebase-Auth -> 401
+    const noFbRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
+        method: "POST",
+        headers: baseHeaders,
+        body: JSON.stringify({ operation: "list" })
+      }),
+      env
+    );
+    assert.equal(noFbRes.status, 401);
+
+    // 3. Expired / wrong issuer / wrong audience / invalid sig Firebase JWT -> 401
+    const expiredJwt = await fixture.signFirebaseJwt("uid-alice", { exp: Math.floor(Date.now() / 1000) - 60 });
+    const wrongIssJwt = await fixture.signFirebaseJwt("uid-alice", { iss: "https://evil.example.com" });
+    const wrongAudJwt = await fixture.signFirebaseJwt("uid-alice", { aud: "other-project" });
+    const goodAliceJwt = await fixture.signFirebaseJwt("uid-alice");
+    const tamperedJwt = goodAliceJwt.slice(0, -4) + "AAAA";
+    for (const badToken of [expiredJwt, wrongIssJwt, wrongAudJwt, tamperedJwt]) {
+      const badRes = await worker.fetch(
+        new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
+          method: "POST",
+          headers: { ...baseHeaders, "X-Firebase-Auth": badToken },
+          body: JSON.stringify({ operation: "list" })
+        }),
+        env
+      );
+      assert.equal(badRes.status, 401);
+    }
+
+    const aliceHeaders = { ...baseHeaders, "X-Firebase-Auth": goodAliceJwt };
+    const goodBobJwt = await fixture.signFirebaseJwt("uid-bob");
+    const bobHeaders = { ...baseHeaders, "X-Firebase-Auth": goodBobJwt };
+
+    // 4. PrivacyGuard blocks OTP/secrets even for authenticated Firebase user
+    const piiRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
+        method: "POST",
+        headers: aliceHeaders,
+        body: JSON.stringify({ operation: "save", title: "Login", content: "My OTP is 492817" })
+      }),
+      env
+    );
+    assert.equal(piiRes.status, 422);
+
+    // 5. Alice saves memory (forged body.userId = "uid-bob" must be ignored)
+    const saveRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
+        method: "POST",
+        headers: aliceHeaders,
+        body: JSON.stringify({
+          operation: "save",
+          id: "mem_alice_coffee",
+          userId: "uid-bob",
+          title: "Coffee",
+          content: "Prefers black coffee"
+        })
+      }),
+      env
+    );
+    assert.equal(saveRes.status, 201);
+    const saveJson = await saveRes.json();
+    assert.equal(saveJson.encrypted, false);
+    assert.equal(db.memoryRows[0].user_id, "uid-alice");
+
+    // 6. Encrypted ENCv1 payload persists and reports encrypted: true
+    const encSaveRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
+        method: "POST",
+        headers: aliceHeaders,
+        body: JSON.stringify({
+          operation: "save",
+          id: "mem_alice_enc",
+          title: "Project",
+          content: "ENCv1:AbCdEfGhIjKlMnOpQrStUvWxYz123456==",
+          encrypted: true
+        })
+      }),
+      env
+    );
+    assert.equal(encSaveRes.status, 201);
+    const encSaveJson = await encSaveRes.json();
+    assert.equal(encSaveJson.encrypted, true);
+
+    // 7. Alice searches her memories
+    const aliceSearch = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
+        method: "POST",
+        headers: aliceHeaders,
+        body: JSON.stringify({ operation: "search", query: "coffee" })
+      }),
+      env
+    );
+    const aliceSearchJson = await aliceSearch.json();
+    assert.equal(aliceSearchJson.memories.length, 1);
+
+    // 8. Bob cannot see Alice's memories, cannot overwrite Alice's ID (403), and cannot delete Alice's row
+    const bobList = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
+        method: "POST",
+        headers: bobHeaders,
+        body: JSON.stringify({ operation: "list" })
+      }),
+      env
+    );
+    const bobListJson = await bobList.json();
+    assert.equal(bobListJson.memories.length, 0);
+
+    const bobOverwrite = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
+        method: "POST",
+        headers: bobHeaders,
+        body: JSON.stringify({
+          operation: "save",
+          id: "mem_alice_coffee",
+          title: "Hijacked",
+          content: "Tampered"
+        })
+      }),
+      env
+    );
+    assert.equal(bobOverwrite.status, 403);
+
+    const bobDelete = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
+        method: "POST",
+        headers: bobHeaders,
+        body: JSON.stringify({ operation: "delete", id: "mem_alice_coffee" })
+      }),
+      env
+    );
+    const bobDeleteJson = await bobDelete.json();
+    assert.equal(bobDeleteJson.deleted, 0);
+    assert.equal(db.memoryRows.length, 2);
+
+    // 9. Alice deletes one item and clears the rest
+    const aliceDelete = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
+        method: "POST",
+        headers: aliceHeaders,
+        body: JSON.stringify({ operation: "delete", id: "mem_alice_coffee" })
+      }),
+      env
+    );
+    const aliceDeleteJson = await aliceDelete.json();
+    assert.equal(aliceDeleteJson.deleted, 1);
+
+    const aliceClear = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
+        method: "POST",
+        headers: aliceHeaders,
+        body: JSON.stringify({ operation: "clear" })
+      }),
+      env
+    );
+    const aliceClearJson = await aliceClear.json();
+    assert.equal(aliceClearJson.deleted, 1);
+    assert.equal(db.memoryRows.length, 0);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("POST /api/awareness, /api/automation (UID-scoped), and /api/execute enforce validation and risk gates", async () => {
+  const realFetch = globalThis.fetch;
+  const fixture = await createTestRsaJwksFixture();
+  try {
+    globalThis.fetch = async (url) => {
+      if (String(url) === FIREBASE_JWKS_URL) return fixture.jwksResponse();
+      return new Response("Not found", { status: 404 });
+    };
+    const aliceJwt = await fixture.signFirebaseJwt("uid-alice");
+    const bobJwt = await fixture.signFirebaseJwt("uid-bob");
+    const db = makeFakeD1();
+    const env = makeBaseEnv({ DB: db });
+    const headers = {
+      Authorization: "Bearer test-secret-token-123",
+      "X-Firebase-Auth": aliceJwt,
+      "Content-Type": "application/json"
+    };
+
+    // Awareness recommendation on low battery
+    const awareRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/awareness", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ batteryPercent: 12, charging: false, online: true, networkType: "wifi" })
+      }),
+      env
+    );
+    assert.equal(awareRes.status, 200);
+    const awareJson = await awareRes.json();
+    assert.ok(awareJson.recommendations.some((r) => r.includes("Battery is low")));
+
+    // Automation CRUD scoped to verified Firebase UID
+    const autoAdd = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/automation", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ operation: "add", name: "Morning YouTube", actionTool: "open_app" })
+      }),
+      env
+    );
+    assert.equal(autoAdd.status, 201);
+    const autoAddJson = await autoAdd.json();
+
+    const bobAutoList = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/automation", {
+        method: "POST",
+        headers: { ...headers, "X-Firebase-Auth": bobJwt },
+        body: JSON.stringify({ operation: "list" })
+      }),
+      env
+    );
+    assert.equal((await bobAutoList.json()).rules.length, 0);
+
+    const aliceToggle = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/automation", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ operation: "toggle", id: autoAddJson.id, enabled: false })
+      }),
+      env
+    );
+    assert.equal(aliceToggle.status, 200);
+
+    const aliceDel = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/automation", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ operation: "delete", id: autoAddJson.id })
+      }),
+      env
+    );
+    assert.equal((await aliceDel.json()).deleted, 1);
+
+    // Execute validation + HIGH risk confirmation gate
+    const highRiskUnconfirmed = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/execute", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ toolId: "make_phone_call", args: { target: "Mom" }, confirmed: false })
+      }),
+      env
+    );
+    assert.equal(highRiskUnconfirmed.status, 403);
+    const gateJson = await highRiskUnconfirmed.json();
+    assert.equal(gateJson.requiresConfirmation, true);
+
+    const lowRiskOk = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/execute", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ toolId: "open_app", args: { appName: "YouTube" } })
+      }),
+      env
+    );
+    assert.equal(lowRiskOk.status, 200);
+    const execJson = await lowRiskOk.json();
+    assert.equal(execJson.validated, true);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("POST /api/research verifies citations and accurately reports researchLogSaved based on D1 binding", async () => {
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("en.wikipedia.org")) {
+        return new Response(
+          JSON.stringify({
+            query: {
+              search: [{ title: "Solid-state battery", snippet: "Uses solid electrodes and solid electrolytes." }]
+            }
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (u.includes("api.duckduckgo.com")) {
+        return new Response(JSON.stringify({ AbstractText: "", RelatedTopics: [] }), { status: 200 });
+      }
+      if (u.includes("generativelanguage.googleapis.com")) {
+        return new Response(
+          JSON.stringify({
+            candidates: [{
+              content: {
+                parts: [{
+                  text: JSON.stringify({
+                    executiveSummary: "Solid-state batteries replace liquid electrolytes.",
+                    detailedFindings: "Higher theoretical energy density.",
+                    contradictions: "Manufacturing cost remains debated.",
+                    limitations: "Commercial scale-up is ongoing.",
+                    recommendations: "Monitor automotive validation."
+                  })
+                }]
+              }
+            }]
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const db = makeFakeD1();
+    const withDbRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/research", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token-123",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ query: "Solid-state battery", mode: "DEEP" })
+      }),
+      makeBaseEnv({ DB: db, GEMINI_API_KEY: "gem-research" })
+    );
+    assert.equal(withDbRes.status, 200);
+    const withDbJson = await withDbRes.json();
+    assert.equal(withDbJson.researchLogSaved, true);
+    assert.equal(db.researchRows.length, 1);
+    assert.equal(withDbJson.citations.length, 1);
+    assert.ok(withDbJson.citations[0].url.startsWith("https://en.wikipedia.org/wiki/"));
+
+    const withoutDbRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/research", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token-123",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ query: "Solid-state battery", mode: "DEEP" })
+      }),
+      makeBaseEnv({ GEMINI_API_KEY: "gem-research" })
+    );
+    const withoutDbJson = await withoutDbRes.json();
+    assert.equal(withoutDbJson.researchLogSaved, false);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("ULTRA_KV per-IP rate limiting returns X-RateLimit-Remaining and 429 when limit exceeded", async () => {
+  const kvStore = new Map();
+  const fakeKv = {
+    async get(k) {
+      return kvStore.has(k) ? kvStore.get(k) : null;
+    },
+    async put(k, v) {
+      kvStore.set(k, v);
+    }
   };
+  const env = makeBaseEnv({
+    ULTRA_KV: fakeKv,
+    RATE_LIMIT_PER_MIN: "5",
+    AI: { run: async () => ({ response: '{"reply":"Rate ok"}' }) }
+  });
 
-  // Privacy guard blocks OTP/secrets
-  const piiRes = await worker.fetch(
-    new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
+  for (let i = 0; i < 5; i++) {
+    const res = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token-123",
+          "CF-Connecting-IP": "203.0.113.42",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ provider: "cloudflare", message: "Ping" })
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("X-RateLimit-Remaining"), String(4 - i));
+  }
+
+  const limitedRes = await worker.fetch(
+    new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
       method: "POST",
-      headers,
-      body: JSON.stringify({ operation: "save", title: "Login", content: "My OTP is 492817" })
+      headers: {
+        Authorization: "Bearer test-secret-token-123",
+        "CF-Connecting-IP": "203.0.113.42",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ provider: "cloudflare", message: "Blocked" })
     }),
     env
   );
-  assert.equal(piiRes.status, 422);
+  assert.equal(limitedRes.status, 429);
+  const limitedJson = await limitedRes.json();
+  assert.equal(limitedJson.errorType, "rate_limit");
+});
 
-  // Safe save + search
-  const saveRes = await worker.fetch(
-    new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ operation: "save", title: "Coffee", content: "Prefers black coffee" })
-    }),
-    env
-  );
-  assert.equal(saveRes.status, 201);
+test("D1 SQL migrations 0001..0003 apply cleanly on SQLite and match all Worker queries", () => {
+  const migrationsDir = path.resolve(process.cwd(), "migrations");
+  const files = fs.readdirSync(migrationsDir).filter((f) => f.endsWith(".sql")).sort();
+  assert.deepEqual(files, ["0001_init.sql", "0002_intelligence_upgrade.sql", "0003_worker_routes.sql"]);
 
-  const searchRes = await worker.fetch(
-    new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ operation: "search", query: "coffee" })
-    }),
-    env
-  );
-  const searchJson = await searchRes.json();
-  assert.equal(searchJson.memories.length, 1);
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    for (const file of files) {
+      const sql = fs.readFileSync(path.join(migrationsDir, file), "utf8");
+      sqlite.exec(sql);
+    }
+    const tableRows = sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+      .all();
+    const tables = tableRows.map((r) => r.name);
+    for (const expected of [
+      "tasks",
+      "audit_logs",
+      "memory_snapshots",
+      "research_logs",
+      "feedback_metrics",
+      "automation_rules"
+    ]) {
+      assert.ok(tables.includes(expected), `Missing table ${expected}`);
+    }
 
-  // Awareness recommendation on low battery
-  const awareRes = await worker.fetch(
-    new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/awareness", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ batteryPercent: 12, charging: false, online: true, networkType: "wifi" })
-    }),
-    env
-  );
-  assert.equal(awareRes.status, 200);
-  const awareJson = await awareRes.json();
-  assert.ok(awareJson.recommendations.some((r) => r.includes("Battery is low")));
-
-  // Automation CRUD
-  const autoAdd = await worker.fetch(
-    new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/automation", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ operation: "add", name: "Morning YouTube", actionTool: "open_app" })
-    }),
-    env
-  );
-  assert.equal(autoAdd.status, 201);
-
-  // Execute validation + HIGH risk confirmation gate
-  const highRiskUnconfirmed = await worker.fetch(
-    new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/execute", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ toolId: "make_phone_call", args: { target: "Mom" }, confirmed: false })
-    }),
-    env
-  );
-  assert.equal(highRiskUnconfirmed.status, 403);
-  const gateJson = await highRiskUnconfirmed.json();
-  assert.equal(gateJson.requiresConfirmation, true);
-
-  const lowRiskOk = await worker.fetch(
-    new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/execute", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ toolId: "open_app", args: { appName: "YouTube" } })
-    }),
-    env
-  );
-  assert.equal(lowRiskOk.status, 200);
-  const execJson = await lowRiskOk.json();
-  assert.equal(execJson.validated, true);
+    // Exercise memory_snapshots upsert & ownership select against real SQLite schema
+    sqlite.prepare(
+      "INSERT INTO memory_snapshots (id, user_id, category, title, content_redacted, expires_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+    ).run("mem_1", "uid-alice", "PREFERENCE", "Tea", "ENCv1:abc", 0, Date.now());
+    const owner = sqlite.prepare("SELECT user_id FROM memory_snapshots WHERE id = ?1 LIMIT 1").get("mem_1");
+    assert.equal(owner.user_id, "uid-alice");
+  } finally {
+    sqlite.close();
+  }
 });
 
 test("POST /api/voice covers Gemini 200 OK, auto fallback, empty message 400, missing AI 503, 504 timeout, tools shapes, and TTS model guard", async () => {

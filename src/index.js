@@ -379,7 +379,8 @@ function decodeBase64UrlToUint8Array(b64u) {
   return bytes;
 }
 
-async function verifyJwtWithJwks(token, jwksUrl, expectedIssPrefix, expectedAud) {
+async function verifyJwtWithJwks(token, jwksUrl, expectedIss, expectedAud, options = {}) {
+  const { requireExactIss = true, requireSub = false } = options;
   const parts = String(token || "").split(".");
   if (parts.length !== 3) return { valid: false, reason: "malformed_jwt" };
   let header;
@@ -394,11 +395,25 @@ async function verifyJwtWithJwks(token, jwksUrl, expectedIssPrefix, expectedAud)
   if (typeof payload.exp !== "number" || payload.exp <= nowSec) {
     return { valid: false, reason: "jwt_expired" };
   }
+  if (payload.nbf !== undefined && (typeof payload.nbf !== "number" || payload.nbf > nowSec + 60)) {
+    return { valid: false, reason: "jwt_not_before" };
+  }
+  if (payload.iat !== undefined && (typeof payload.iat !== "number" || payload.iat > nowSec + 300)) {
+    return { valid: false, reason: "jwt_issued_in_future" };
+  }
   if (expectedAud && payload.aud !== expectedAud && !(Array.isArray(payload.aud) && payload.aud.includes(expectedAud))) {
     return { valid: false, reason: "jwt_audience_mismatch" };
   }
-  if (expectedIssPrefix && typeof payload.iss === "string" && !payload.iss.startsWith(expectedIssPrefix)) {
-    return { valid: false, reason: "jwt_issuer_mismatch" };
+  if (expectedIss) {
+    const iss = typeof payload.iss === "string" ? payload.iss : "";
+    const issMatches = requireExactIss ? iss === expectedIss : iss.startsWith(expectedIss);
+    if (!issMatches) {
+      return { valid: false, reason: "jwt_issuer_mismatch" };
+    }
+  }
+  const sub = typeof payload.sub === "string" ? payload.sub.trim() : "";
+  if (requireSub && (!sub || sub.length > 128)) {
+    return { valid: false, reason: "jwt_missing_sub" };
   }
   if (header.alg !== "RS256" || !header.kid) {
     return { valid: false, reason: "unsupported_jwt_alg" };
@@ -420,7 +435,7 @@ async function verifyJwtWithJwks(token, jwksUrl, expectedIssPrefix, expectedAud)
   const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
   const signature = decodeBase64UrlToUint8Array(parts[2]);
   const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", cryptoKey, signature, signedData);
-  return ok ? { valid: true, sub: payload.sub || null } : { valid: false, reason: "jwt_signature_invalid" };
+  return ok ? { valid: true, sub: sub || null } : { valid: false, reason: "jwt_signature_invalid" };
 }
 
 async function evaluateFirebaseHeaders(request, env) {
@@ -431,35 +446,50 @@ async function evaluateFirebaseHeaders(request, env) {
   const requireAppCheck = String(env?.REQUIRE_FIREBASE_APP_CHECK || "false").trim().toLowerCase() === "true";
 
   const status = {
+    firebaseProjectConfigured: Boolean(projectId),
     firebaseAuthPresent: Boolean(firebaseAuthHeader),
     firebaseAppCheckPresent: Boolean(appCheckHeader),
     firebaseAuthVerified: false,
-    firebaseAppCheckVerified: false
+    firebaseAppCheckVerified: false,
+    uid: null
   };
+  let firebaseAuthError = "";
+  let firebaseAuthStatus = 401;
 
   if ((requireFirebaseAuth || firebaseAuthHeader) && projectId) {
     if (!firebaseAuthHeader) {
-      if (requireFirebaseAuth) return { ok: false, status: 401, error: "Missing X-Firebase-Auth ID token.", meta: status };
+      firebaseAuthError = "Missing X-Firebase-Auth ID token.";
+      if (requireFirebaseAuth) return { ok: false, status: 401, error: firebaseAuthError, meta: status };
     } else {
       try {
         const res = await verifyJwtWithJwks(
           firebaseAuthHeader,
           "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com",
           `https://securetoken.google.com/${projectId}`,
-          projectId
+          projectId,
+          { requireExactIss: true, requireSub: true }
         );
         status.firebaseAuthVerified = res.valid;
-        if (!res.valid && requireFirebaseAuth) {
-          return { ok: false, status: 401, error: `Invalid Firebase Auth token (${res.reason}).`, meta: status };
+        if (res.valid) {
+          status.uid = res.sub;
+        } else {
+          firebaseAuthError = `Invalid Firebase Auth token (${res.reason}).`;
+          if (requireFirebaseAuth) {
+            return { ok: false, status: 401, error: firebaseAuthError, meta: status };
+          }
         }
       } catch {
+        firebaseAuthError = "Unable to verify Firebase Auth token.";
+        firebaseAuthStatus = 503;
         if (requireFirebaseAuth) {
-          return { ok: false, status: 503, error: "Unable to verify Firebase Auth token.", meta: status };
+          return { ok: false, status: 503, error: firebaseAuthError, meta: status };
         }
       }
     }
   } else if (requireFirebaseAuth) {
-    return { ok: false, status: 503, error: "REQUIRE_FIREBASE_AUTH enabled without FIREBASE_PROJECT_ID.", meta: status };
+    firebaseAuthError = "REQUIRE_FIREBASE_AUTH enabled without FIREBASE_PROJECT_ID.";
+    firebaseAuthStatus = 503;
+    return { ok: false, status: 503, error: firebaseAuthError, meta: status };
   }
 
   if (requireAppCheck) {
@@ -471,7 +501,8 @@ async function evaluateFirebaseHeaders(request, env) {
         appCheckHeader,
         "https://firebaseappcheck.googleapis.com/v1/jwks",
         "https://firebaseappcheck.googleapis.com/",
-        null
+        null,
+        { requireExactIss: false, requireSub: false }
       );
       status.firebaseAppCheckVerified = res.valid;
       if (!res.valid) {
@@ -482,7 +513,7 @@ async function evaluateFirebaseHeaders(request, env) {
     }
   }
 
-  return { ok: true, meta: status };
+  return { ok: true, meta: status, firebaseAuthError, firebaseAuthStatus };
 }
 
 function authorizeRequest(request, env, url) {
@@ -1109,6 +1140,8 @@ export default {
         d1Configured: Boolean(env?.DB),
         kvConfigured: Boolean(env?.ULTRA_KV),
         firebaseAuthOptional: Boolean(typeof env?.FIREBASE_PROJECT_ID === "string" && env.FIREBASE_PROJECT_ID.trim()),
+        firebaseProjectConfigured: Boolean(typeof env?.FIREBASE_PROJECT_ID === "string" && env.FIREBASE_PROJECT_ID.trim()),
+        cloudMemoryReady: Boolean(env?.DB && typeof env?.FIREBASE_PROJECT_ID === "string" && env.FIREBASE_PROJECT_ID.trim()),
         ttsModel,
         toolCount: Object.keys(TOOL_SCHEMAS).length,
         providers: {
@@ -1140,6 +1173,7 @@ export default {
         ...(openaiConfigured ? ["openai"] : []),
         ...(workersAiConfigured ? ["workers_ai"] : [])
       ];
+      const firebaseProjectConfigured = Boolean(typeof env?.FIREBASE_PROJECT_ID === "string" && env.FIREBASE_PROJECT_ID.trim());
       return respond({
         ok: true,
         status: "online",
@@ -1164,6 +1198,8 @@ export default {
           workersAi: workersAiConfigured,
           d1Database: Boolean(env?.DB),
           kvRateLimit: Boolean(env?.ULTRA_KV),
+          firebaseProjectConfigured,
+          cloudMemoryReady: Boolean(env?.DB && firebaseProjectConfigured),
           geminiConfigured,
           openaiConfigured
         },
@@ -1517,7 +1553,7 @@ export default {
       const confirmed = Boolean(body.confirmed);
       if (validation.riskLevel === "HIGH" && !confirmed) {
         await recordAuditSafe(env, {
-          userId: String(body.userId || "device"),
+          userId: firebaseCheck.meta.uid || String(body.userId || "device"),
           toolId,
           riskLevel: validation.riskLevel,
           status: "CONFIRMATION_REQUIRED",
@@ -1532,7 +1568,7 @@ export default {
         }, 403);
       }
       await recordAuditSafe(env, {
-        userId: String(body.userId || "device"),
+        userId: firebaseCheck.meta.uid || String(body.userId || "device"),
         toolId,
         riskLevel: validation.riskLevel,
         status: "VALIDATED",
@@ -1594,8 +1630,32 @@ export default {
       } catch {
         return respond({ ok: false, error: "Invalid JSON body" }, 400);
       }
+
+      const projectId = typeof env?.FIREBASE_PROJECT_ID === "string" ? env.FIREBASE_PROJECT_ID.trim() : "";
+      if (!projectId) {
+        return respond({
+          ok: false,
+          errorType: "configuration",
+          error: "FIREBASE_PROJECT_ID is not configured on this Worker for per-user cloud memory isolation."
+        }, 503);
+      }
+      if (!firebaseCheck.meta.firebaseAuthPresent) {
+        return respond({
+          ok: false,
+          errorType: "auth",
+          error: "Missing X-Firebase-Auth token for cloud memory."
+        }, 401);
+      }
+      if (!firebaseCheck.meta.firebaseAuthVerified || !firebaseCheck.meta.uid) {
+        return respond({
+          ok: false,
+          errorType: "auth",
+          error: firebaseCheck.firebaseAuthError || "Invalid or expired Firebase Auth token."
+        }, firebaseCheck.firebaseAuthStatus || 401);
+      }
+
       const operation = String(body.operation || "list").toLowerCase().trim();
-      const userId = String(body.userId || "device").slice(0, 64);
+      const userId = firebaseCheck.meta.uid;
 
       if (!env.DB) {
         return respond({
@@ -1608,7 +1668,7 @@ export default {
       try {
         if (operation === "save") {
           const title = String(body.title || "").trim().slice(0, 80);
-          const content = String(body.content || "").trim().slice(0, 600);
+          const content = String(body.content || "").trim().slice(0, 1400);
           const category = String(body.category || "KNOWLEDGE").toUpperCase().slice(0, 32);
           if (!title || !content) {
             return respond({ ok: false, error: "Both title and content are required" }, 400);
@@ -1620,17 +1680,39 @@ export default {
               error: "Blocked by PrivacyGuard: passwords, OTP codes, and API tokens cannot be stored."
             }, 422);
           }
-          const id = String(body.id || "").trim() || `mem_${crypto.randomUUID().slice(0, 12)}`;
+          const rawId = String(body.id || "").trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+          const id = rawId || `mem_${crypto.randomUUID().slice(0, 12)}`;
+          const existingOwnerRow = await env.DB.prepare(
+            "SELECT user_id FROM memory_snapshots WHERE id = ?1 LIMIT 1"
+          )
+            .bind(id)
+            .first();
+          if (existingOwnerRow && existingOwnerRow.user_id !== userId) {
+            return respond({
+              ok: false,
+              errorType: "auth",
+              error: "Cannot overwrite memory owned by another user."
+            }, 403);
+          }
           const now = Date.now();
-          const ttlDays = Math.max(1, Math.min(365, Number(body.ttlDays || 30)));
-          const expiresAt = now + ttlDays * 86_400_000;
+          const ttlDays = Math.max(0, Math.min(365, Number(body.ttlDays ?? 30)));
+          const expiresAt = ttlDays === 0 ? 0 : now + ttlDays * 86_400_000;
           await env.DB.prepare(
             "INSERT INTO memory_snapshots (id, user_id, category, title, content_redacted, expires_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) " +
-              "ON CONFLICT(id) DO UPDATE SET category = excluded.category, title = excluded.title, content_redacted = excluded.content_redacted, expires_at = excluded.expires_at, updated_at = excluded.updated_at"
+              "ON CONFLICT(id) DO UPDATE SET category = excluded.category, title = excluded.title, content_redacted = excluded.content_redacted, expires_at = excluded.expires_at, updated_at = excluded.updated_at WHERE memory_snapshots.user_id = excluded.user_id"
           )
             .bind(id, userId, category, title, content, expiresAt, now)
             .run();
-          return respond({ ok: true, operation: "save", id, category, title, updatedAt: now }, 201);
+          return respond({
+            ok: true,
+            operation: "save",
+            id,
+            category,
+            title,
+            encrypted: content.startsWith("ENCv1:") || Boolean(body.encrypted),
+            expiresAt,
+            updatedAt: now
+          }, 201);
         }
 
         if (operation === "delete") {
@@ -1666,7 +1748,11 @@ export default {
           )
             .bind(userId, Date.now(), like)
             .all();
-          return respond({ ok: true, operation: "search", memories: rows.results || [] });
+          const memories = (rows.results || []).map((r) => ({
+            ...r,
+            encrypted: String(r.content_redacted || "").startsWith("ENCv1:")
+          }));
+          return respond({ ok: true, operation: "search", memories });
         }
 
         // Default: list or export
@@ -1677,7 +1763,11 @@ export default {
         )
           .bind(userId, Date.now())
           .all();
-        return respond({ ok: true, operation, exportedAt: new Date().toISOString(), memories: rows.results || [] });
+        const memories = (rows.results || []).map((r) => ({
+          ...r,
+          encrypted: String(r.content_redacted || "").startsWith("ENCv1:")
+        }));
+        return respond({ ok: true, operation, exportedAt: new Date().toISOString(), memories });
       } catch (err) {
         logStructured("error", "d1_memory_failed", { message: err?.message || "d1 error" });
         return respond({ ok: false, error: "Memory database operation failed" }, 500);
@@ -1692,7 +1782,7 @@ export default {
         return respond({ ok: false, error: "Invalid JSON body" }, 400);
       }
       const operation = String(body.operation || "list").toLowerCase().trim();
-      const userId = String(body.userId || "device").slice(0, 64);
+      const userId = firebaseCheck.meta.uid || String(body.userId || "device").slice(0, 64);
 
       if (!env.DB) {
         return respond({
@@ -1774,7 +1864,7 @@ export default {
     if (pathname === "/api/tasks" && request.method === "GET") {
       if (!env.DB) return respond({ ok: false, error: "D1 database (DB) is not bound" }, 503);
       try {
-        const userId = url.searchParams.get("userId") || "default";
+        const userId = firebaseCheck.meta.uid || url.searchParams.get("userId") || "default";
         const rows = await env.DB.prepare(
           "SELECT id, user_id, title, status, tool_id, created_at, updated_at FROM tasks WHERE user_id = ?1 ORDER BY updated_at DESC LIMIT 50"
         )
@@ -1805,7 +1895,7 @@ export default {
         )
           .bind(
             id,
-            String(body.userId || "default"),
+            firebaseCheck.meta.uid || String(body.userId || "default"),
             title.slice(0, 200),
             String(body.status || "PENDING"),
             String(body.toolId || ""),
@@ -1836,11 +1926,13 @@ export default {
         return respond({ ok: false, error: "Invalid task status" }, 422);
       }
       try {
-        const res = await env.DB.prepare(
-          "UPDATE tasks SET status = ?1, updated_at = ?2 WHERE id = ?3"
-        )
-          .bind(nextStatus, Date.now(), taskId)
-          .run();
+        const res = firebaseCheck.meta.uid
+          ? await env.DB.prepare(
+              "UPDATE tasks SET status = ?1, updated_at = ?2 WHERE id = ?3 AND user_id = ?4"
+            ).bind(nextStatus, Date.now(), taskId, firebaseCheck.meta.uid).run()
+          : await env.DB.prepare(
+              "UPDATE tasks SET status = ?1, updated_at = ?2 WHERE id = ?3"
+            ).bind(nextStatus, Date.now(), taskId).run();
         if ((res.meta?.changes || 0) === 0) {
           return respond({ ok: false, error: "Task not found" }, 404);
         }
@@ -1854,7 +1946,7 @@ export default {
     if (pathname === "/api/audit" && request.method === "GET") {
       if (!env.DB) return respond({ ok: false, error: "D1 database (DB) is not bound" }, 503);
       try {
-        const userId = url.searchParams.get("userId") || "device";
+        const userId = firebaseCheck.meta.uid || url.searchParams.get("userId") || "device";
         const rows = await env.DB.prepare(
           "SELECT id, user_id, tool_id, risk_level, status, summary, created_at FROM audit_logs WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 50"
         )
@@ -1876,7 +1968,7 @@ export default {
         return respond({ ok: false, error: "Invalid JSON body" }, 400);
       }
       await recordAuditSafe(env, {
-        userId: "anonymous",
+        userId: firebaseCheck.meta.uid || "anonymous",
         toolId: String(body.toolId || "tool").slice(0, 64),
         riskLevel: String(body.riskLevel || "LOW").slice(0, 16),
         status: String(body.status || "OK").slice(0, 24),
@@ -2146,6 +2238,7 @@ export default {
 
       const citations = await gatherVerifiedResearchSources(query, mode);
       const synthesis = await synthesizeResearchReport(env, query, mode, language, citations);
+      let researchLogSaved = false;
 
       if (env.DB) {
         try {
@@ -2154,7 +2247,7 @@ export default {
           )
             .bind(
               crypto.randomUUID(),
-              "anonymous",
+              firebaseCheck.meta.uid || "anonymous",
               mode.slice(0, 32),
               query.slice(0, 120),
               citations.length,
@@ -2162,6 +2255,7 @@ export default {
               Date.now()
             )
             .run();
+          researchLogSaved = true;
         } catch (err) {
           logStructured("warn", "d1_research_log_failed", { message: err?.message || "d1 error" });
         }
@@ -2171,6 +2265,7 @@ export default {
         ok: true,
         provider: synthesis.provider || "ultra-research-gateway",
         mode,
+        researchLogSaved,
         executiveSummary: String(synthesis.executiveSummary || "Research completed.").trim(),
         detailedFindings: String(synthesis.detailedFindings || "").trim(),
         contradictions: String(synthesis.contradictions || "").trim(),

@@ -9,6 +9,7 @@ import com.ultra.assistant.control.NotificationRepository
 import com.ultra.assistant.data.LocalSettingsRepository
 import com.ultra.assistant.data.NetworkMonitor
 import com.ultra.assistant.firebase.CloudSyncRepository
+import com.ultra.assistant.memory.D1CloudMemoryClient
 import com.ultra.assistant.memory.MemoryManager
 import com.ultra.assistant.research.ResearchEngine
 import com.ultra.assistant.security.SecurityManager
@@ -26,6 +27,9 @@ object UltraRuntime {
 
     @Volatile
     private var cloudRepo: CloudSyncRepository? = null
+
+    @Volatile
+    private var d1Client: D1CloudMemoryClient? = null
 
     @Volatile
     private var memoryMgr: MemoryManager? = null
@@ -63,12 +67,18 @@ object UltraRuntime {
             cloudRepo ?: CloudSyncRepository(context.applicationContext).also { cloudRepo = it }
         }
 
+    fun d1CloudMemoryClient(context: Context): D1CloudMemoryClient =
+        d1Client ?: synchronized(this) {
+            d1Client ?: D1CloudMemoryClient(context.applicationContext).also { d1Client = it }
+        }
+
     fun memoryManager(context: Context): MemoryManager =
         memoryMgr ?: synchronized(this) {
             memoryMgr ?: MemoryManager(
                 context = context.applicationContext,
                 settingsRepository = settingsRepository(context),
-                cloudSync = null
+                cloudSync = null,
+                d1CloudMemoryClient = d1CloudMemoryClient(context)
             ).also { memoryMgr = it }
         }
 
@@ -141,6 +151,7 @@ object UltraRuntime {
             settingsRepo = null
             networkMon = null
             cloudRepo = null
+            d1Client = null
             memoryMgr = null
             researchEng = null
             awarenessEng = null

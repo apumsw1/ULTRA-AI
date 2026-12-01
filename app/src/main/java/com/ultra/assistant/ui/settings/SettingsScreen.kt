@@ -62,6 +62,7 @@ import com.ultra.assistant.data.ChatBackgroundStyle
 import com.ultra.assistant.data.UltraSettings
 import com.ultra.assistant.data.UltraThemeStyle
 import com.ultra.assistant.data.VoiceGender
+import com.ultra.assistant.memory.CloudMemorySyncStatus
 import com.ultra.assistant.memory.ConversationSessionEntity
 import com.ultra.assistant.memory.MemoryRecordEntity
 import com.ultra.assistant.permissions.PermissionAuditSnapshot
@@ -90,6 +91,15 @@ fun SettingsScreen(
     onlineDiagnostic: String,
     workerHealthStatus: String?,
     workerHealthSnapshot: WorkerHealthSnapshot = WorkerHealthSnapshot(),
+    isGoogleSignedIn: Boolean = false,
+    signedInEmail: String? = null,
+    cloudMemoryStatus: CloudMemorySyncStatus = CloudMemorySyncStatus.DISABLED,
+    cloudMemoryStatusMessage: String = "",
+    onGoogleSignIn: () -> Unit = {},
+    onGoogleSignOut: () -> Unit = {},
+    onUpdateCloudSyncConfig: (Boolean, Boolean) -> Unit = { _, _ -> },
+    onSyncCloudMemoryNow: () -> Unit = {},
+    onPullCloudMemoryNow: () -> Unit = {},
     onUpdateUserDisplayName: (String) -> Unit,
     onSelectAppUiLanguage: (String) -> Unit,
     onUpdatePersonality: (AssistantPersonality, String) -> Unit,
@@ -210,6 +220,10 @@ fun SettingsScreen(
                         StatusPill(
                             label = if (workerHealthSnapshot.workersAiConnected) "Workers AI Connected" else "Workers AI Off",
                             color = if (workerHealthSnapshot.workersAiConnected) EmeraldVerified else AmberWarning
+                        )
+                        StatusPill(
+                            label = if (workerHealthSnapshot.d1DatabaseConnected) "D1 Connected" else "D1 Off",
+                            color = if (workerHealthSnapshot.d1DatabaseConnected) EmeraldVerified else AmberWarning
                         )
                     }
                 }
@@ -758,11 +772,29 @@ fun SettingsScreen(
         // 16 & 17. Dual-Tier Memory, Encryption, Privacy & Ephemeral Session Controls
         item {
             HudCard {
-                Text(copy.settingsMemoryPrivacyTitle, style = MaterialTheme.typography.titleMedium)
+                val cloudStatusColor = when (cloudMemoryStatus) {
+                    CloudMemorySyncStatus.ACTIVE -> EmeraldVerified
+                    CloudMemorySyncStatus.SYNCING, CloudMemorySyncStatus.PENDING_VERIFY -> ArcCyan
+                    CloudMemorySyncStatus.ERROR -> CrimsonAlert
+                    else -> AmberWarning
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(copy.settingsMemoryPrivacyTitle, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    StatusPill(
+                        label = cloudMemoryStatus.label,
+                        color = cloudStatusColor
+                    )
+                }
                 Text(
-                    "Active chats stay RAM-only. Opt-in Long-Term Memories stay local on device with AES-256-GCM encryption and PrivacyGuard secret filtering. Cloud sync stays disabled.",
+                    cloudMemoryStatusMessage.ifBlank {
+                        "Active chats stay RAM-only. Opt-in Long-Term Memories persist locally with AES-256-GCM encryption and optional UID-isolated Cloudflare D1 cloud backup."
+                    },
                     style = MaterialTheme.typography.bodySmall,
-                    color = EmeraldVerified
+                    color = if (cloudMemoryStatus == CloudMemorySyncStatus.ERROR) CrimsonAlert else EmeraldVerified
                 )
 
                 Row(
@@ -811,6 +843,86 @@ fun SettingsScreen(
                     }
                 )
 
+                Text("Cloudflare D1 Encrypted Backup (Opt-in)", style = MaterialTheme.typography.labelMedium, color = ArcCyan)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            if (isGoogleSignedIn) {
+                                signedInEmail?.let { "Google Account: $it" } ?: "Google Account Connected"
+                            } else {
+                                "Google Sign-In required for cloud isolation"
+                            },
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            "Uses Jetpack Credential Manager — never anonymous login.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (isGoogleSignedIn) {
+                        OutlinedButton(
+                            onClick = onGoogleSignOut,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("settings_google_signout_button")
+                        ) {
+                            Text("Sign Out")
+                        }
+                    } else {
+                        Button(
+                            onClick = onGoogleSignIn,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("settings_google_signin_button")
+                        ) {
+                            Text("Sign In")
+                        }
+                    }
+                }
+                SettingsSwitchRow(
+                    label = "Enable Cloudflare D1 Cloud Memory Sync",
+                    checked = settings.cloudSyncEnabled,
+                    onCheckedChange = { enabled ->
+                        onUpdateCloudSyncConfig(enabled, settings.encryptCloudMemory)
+                    },
+                    switchTestTag = "settings_cloud_sync_switch"
+                )
+                SettingsSwitchRow(
+                    label = "Encrypt Cloud Memory Snapshots (AES-256-GCM)",
+                    checked = settings.encryptCloudMemory,
+                    onCheckedChange = { encryptCloud ->
+                        onUpdateCloudSyncConfig(settings.cloudSyncEnabled, encryptCloud)
+                    },
+                    switchTestTag = "settings_encrypt_cloud_switch"
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onSyncCloudMemoryNow,
+                        enabled = settings.cloudSyncEnabled && isGoogleSignedIn && isOnline && cloudMemoryStatus != CloudMemorySyncStatus.SYNCING,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("settings_sync_cloud_button")
+                    ) {
+                        Text(if (cloudMemoryStatus == CloudMemorySyncStatus.SYNCING) "Syncing..." else "Sync Now")
+                    }
+                    OutlinedButton(
+                        onClick = onPullCloudMemoryNow,
+                        enabled = settings.cloudSyncEnabled && isGoogleSignedIn && isOnline && cloudMemoryStatus != CloudMemorySyncStatus.SYNCING,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("settings_pull_cloud_button")
+                    ) {
+                        Text("Restore Cloud")
+                    }
+                }
+
                 Text("Memory Retention (TTL)", style = MaterialTheme.typography.labelMedium, color = ArcCyan)
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -831,18 +943,32 @@ fun SettingsScreen(
                     label = "Confirm Sensitive SMS Actions",
                     checked = settings.requireSmsConfirmation,
                     onCheckedChange = {
-                        onUpdatePrivacyConfig(false, false, settings.memoryTtlDays, settings.allowNotificationContext, it, settings.requireCallConfirmation)
+                        onUpdatePrivacyConfig(
+                            settings.cloudSyncEnabled,
+                            settings.encryptCloudMemory,
+                            settings.memoryTtlDays,
+                            settings.allowNotificationContext,
+                            it,
+                            settings.requireCallConfirmation
+                        )
                     }
                 )
                 SettingsSwitchRow(
                     label = "Confirm Direct Phone Calls",
                     checked = settings.requireCallConfirmation,
                     onCheckedChange = {
-                        onUpdatePrivacyConfig(false, false, settings.memoryTtlDays, settings.allowNotificationContext, settings.requireSmsConfirmation, it)
+                        onUpdatePrivacyConfig(
+                            settings.cloudSyncEnabled,
+                            settings.encryptCloudMemory,
+                            settings.memoryTtlDays,
+                            settings.allowNotificationContext,
+                            settings.requireSmsConfirmation,
+                            it
+                        )
                     }
                 )
                 Text(
-                    "Active RAM sessions: ${sessions.size} | Stored memories: ${memories.size} | Cloud Sync: Disabled",
+                    "Active RAM sessions: ${sessions.size} | Stored memories: ${memories.size} | ${cloudMemoryStatus.label}",
                     style = MaterialTheme.typography.labelMedium,
                     color = ArcCyan
                 )
@@ -894,11 +1020,16 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(mem.title, style = MaterialTheme.typography.titleMedium)
-                    StatusPill(
-                        label = if (mem.encrypted) "AES-GCM" else if (mem.id.startsWith("tmp_")) "RAM ONLY" else "LOCAL",
-                        color = if (mem.encrypted) EmeraldVerified else ArcCyan
-                    )
+                    Text(mem.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (mem.syncedToCloud) {
+                            StatusPill(label = "D1 SYNCED", color = EmeraldVerified)
+                        }
+                        StatusPill(
+                            label = if (mem.encrypted) "AES-GCM" else if (mem.id.startsWith("tmp_")) "RAM ONLY" else "LOCAL",
+                            color = if (mem.encrypted) EmeraldVerified else ArcCyan
+                        )
+                    }
                 }
                 Text(mem.content, style = MaterialTheme.typography.bodyMedium)
                 OutlinedButton(onClick = { onDeleteMemory(mem.id) }, modifier = Modifier.height(48.dp)) {
@@ -913,7 +1044,8 @@ fun SettingsScreen(
 private fun SettingsSwitchRow(
     label: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    switchTestTag: String? = null
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -921,7 +1053,11 @@ private fun SettingsSwitchRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = if (switchTestTag != null) Modifier.testTag(switchTestTag) else Modifier
+        )
     }
 }
 

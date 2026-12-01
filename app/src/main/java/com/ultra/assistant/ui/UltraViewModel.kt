@@ -3,6 +3,9 @@ package com.ultra.assistant.ui
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.ultra.assistant.UltraRuntime
 import com.ultra.assistant.automation.RuleManager
 import com.ultra.assistant.automation.TaskScheduler
 import com.ultra.assistant.awareness.AwarenessSnapshot
@@ -37,10 +40,14 @@ import com.ultra.assistant.data.UltraThemeStyle
 import com.ultra.assistant.data.VoiceGender
 import com.ultra.assistant.firebase.CloudSyncRepository
 import com.ultra.assistant.firebase.SyncedMemory
+import com.ultra.assistant.firebase.authStateFlow
+import com.ultra.assistant.firebase.isFirebaseInitialized
 import com.ultra.assistant.memory.AuditLogEntity
 import com.ultra.assistant.memory.AutomationRuleEntity
+import com.ultra.assistant.memory.CloudMemorySyncStatus
 import com.ultra.assistant.memory.ConversationMessageEntity
 import com.ultra.assistant.memory.ConversationSessionEntity
+import com.ultra.assistant.memory.D1CloudMemoryClient
 import com.ultra.assistant.memory.MemoryManager
 import com.ultra.assistant.memory.MemoryRecordEntity
 import com.ultra.assistant.permissions.PermissionAuditSnapshot
@@ -59,6 +66,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -70,7 +79,8 @@ class UltraViewModel(
     private val cloudSyncRepository: CloudSyncRepository,
     private val memoryManager: MemoryManager,
     private val agentManager: AgentManager,
-    private val networkMonitor: NetworkMonitor = NetworkMonitor(appContext)
+    private val networkMonitor: NetworkMonitor = NetworkMonitor(appContext),
+    private val d1CloudMemoryClient: D1CloudMemoryClient = UltraRuntime.d1CloudMemoryClient(appContext)
 ) : ViewModel() {
 
     private val appController = AppController(appContext)
@@ -127,6 +137,27 @@ class UltraViewModel(
     val cloudMemoriesState: StateFlow<UiState<List<SyncedMemory>>> =
         MutableStateFlow<UiState<List<SyncedMemory>>>(UiState.Success(emptyList())).asStateFlow()
 
+    private val firebaseUserFlow: StateFlow<FirebaseUser?> =
+        if (isFirebaseInitialized(appContext)) {
+            runCatching { FirebaseAuth.getInstance().authStateFlow() }
+                .getOrElse { flowOf(null) }
+                .stateIn(
+                    viewModelScope,
+                    SharingStarted.WhileSubscribed(5000L),
+                    runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
+                )
+        } else {
+            MutableStateFlow(null)
+        }
+
+    val isGoogleSignedIn: StateFlow<Boolean> = firebaseUserFlow
+        .map { it != null }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), d1CloudMemoryClient.isUserSignedIn())
+
+    val signedInEmail: StateFlow<String?> = firebaseUserFlow
+        .map { it?.email?.takeIf { email -> email.isNotBlank() } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), d1CloudMemoryClient.signedInEmail())
+
     val latestAgentReport: StateFlow<AgentExecutionReport?> = agentManager.latestReportFlow
     val pendingConfirmation: StateFlow<PendingToolConfirmation?> = agentManager.pendingConfirmationFlow
     val streamingReply: StateFlow<String> = agentManager.streamingReplyFlow
@@ -137,6 +168,82 @@ class UltraViewModel(
     val workerHealthSnapshot: StateFlow<WorkerHealthSnapshot> = agentManager.modelRouter.workerHealthSnapshotFlow
     val notifications: StateFlow<List<CapturedNotification>> = NotificationRepository.notificationsFlow
     val screenSnapshot: StateFlow<AccessibleScreenSnapshot?> = UltraAccessibilityService.latestSnapshotFlow
+
+    private data class CloudStatusInputs(
+        val settings: UltraSettings,
+        val online: Boolean,
+        val signedIn: Boolean,
+        val health: WorkerHealthSnapshot
+    )
+
+    private val _cloudSyncInFlight = MutableStateFlow(false)
+    private val _cloudSyncLastError = MutableStateFlow<String?>(null)
+    private val _cloudSyncLastInfo = MutableStateFlow<String?>(null)
+
+    private val cloudStatusInputs = combine(
+        settings,
+        isOnline,
+        isGoogleSignedIn,
+        workerHealthSnapshot
+    ) { s, online, signedIn, health ->
+        CloudStatusInputs(s, online, signedIn, health)
+    }
+
+    val cloudMemoryStatus: StateFlow<CloudMemorySyncStatus> = combine(
+        cloudStatusInputs,
+        _cloudSyncInFlight,
+        _cloudSyncLastError
+    ) { inputs, inFlight, lastError ->
+        val s = inputs.settings
+        when {
+            !s.cloudSyncEnabled -> CloudMemorySyncStatus.DISABLED
+            !inputs.signedIn -> CloudMemorySyncStatus.SIGN_IN_REQUIRED
+            !UltraSettings.hasWorkerAuthToken(s.workerAuthToken) -> CloudMemorySyncStatus.WORKER_TOKEN_MISSING
+            !inputs.online -> CloudMemorySyncStatus.OFFLINE
+            inputs.health.checked && !inputs.health.d1DatabaseConnected -> CloudMemorySyncStatus.D1_UNAVAILABLE
+            inFlight -> CloudMemorySyncStatus.SYNCING
+            !lastError.isNullOrBlank() -> CloudMemorySyncStatus.ERROR
+            inputs.health.authVerified && inputs.health.d1DatabaseConnected -> CloudMemorySyncStatus.ACTIVE
+            inputs.health.checked && !inputs.health.authVerified -> CloudMemorySyncStatus.ERROR
+            else -> CloudMemorySyncStatus.PENDING_VERIFY
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), CloudMemorySyncStatus.DISABLED)
+
+    val cloudMemoryStatusMessage: StateFlow<String> = combine(
+        cloudStatusInputs,
+        cloudMemoryStatus,
+        _cloudSyncLastError,
+        _cloudSyncLastInfo
+    ) { inputs, status, lastError, lastInfo ->
+        when (status) {
+            CloudMemorySyncStatus.DISABLED ->
+                "Cloud sync is opt-in and currently off. Active chats stay RAM-only and memories stay local."
+            CloudMemorySyncStatus.SIGN_IN_REQUIRED ->
+                "Sign in with Google via Credential Manager to bind encrypted Cloudflare D1 sync to your UID."
+            CloudMemorySyncStatus.WORKER_TOKEN_MISSING ->
+                "Configure ULTRA_AUTH_TOKEN in AI Config or build with the GitHub secret before syncing."
+            CloudMemorySyncStatus.OFFLINE ->
+                "Offline — new memories remain queued locally in Room and sync when reconnected."
+            CloudMemorySyncStatus.D1_UNAVAILABLE ->
+                "Worker reachable, but Cloudflare D1 database binding (DB) is not connected yet."
+            CloudMemorySyncStatus.PENDING_VERIFY ->
+                "Opted-in & signed in. Tap Test Cloudflare or Sync Now to verify Worker & D1."
+            CloudMemorySyncStatus.SYNCING ->
+                "Syncing UID-isolated encrypted memory snapshots with Cloudflare D1..."
+            CloudMemorySyncStatus.ACTIVE -> {
+                val enc = if (inputs.settings.encryptCloudMemory) "AES-256-GCM encrypted" else "redacted plaintext"
+                val extra = lastInfo?.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+                "Cloudflare D1 active ($enc)$extra"
+            }
+            CloudMemorySyncStatus.ERROR ->
+                lastError?.takeIf { it.isNotBlank() }
+                    ?: "Worker authentication or D1 verification failed — check ULTRA_AUTH_TOKEN."
+        }
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000L),
+        "Cloud sync is opt-in and currently off."
+    )
 
     // Intelligence Core Flows
     val brainTelemetry: StateFlow<BrainTelemetryState> = agentManager.agentOrchestrator.telemetry
@@ -184,6 +291,23 @@ class UltraViewModel(
                         )
                         _workerHealthStatus.value = health.getOrElse {
                             "Reconnected • Worker check: ${it.message ?: "unavailable"}"
+                        }
+                        val snap = agentManager.modelRouter.workerHealthSnapshotFlow.value
+                        if (current.cloudSyncEnabled &&
+                            d1CloudMemoryClient.isUserSignedIn() &&
+                            snap.authVerified &&
+                            snap.d1DatabaseConnected
+                        ) {
+                            _cloudSyncLastError.value = null
+                            memoryManager.syncPendingMemoriesToCloud(current.workerEndpoint, current.workerAuthToken)
+                                .onSuccess { pushed ->
+                                    if (pushed > 0) {
+                                        _cloudSyncLastInfo.value = "Auto-synced $pushed item(s)"
+                                    }
+                                }
+                                .onFailure { err ->
+                                    _cloudSyncLastError.value = err.message
+                                }
                         }
                     }
                 }
@@ -549,6 +673,162 @@ class UltraViewModel(
             }
             agentManager.securityManager.refreshAudit()
             _statusBanner.value = "Privacy & Memory settings saved."
+        }
+    }
+
+    fun updateCloudSyncConfig(enabled: Boolean, encryptCloud: Boolean) {
+        _cloudSyncLastError.value = null
+        viewModelScope.launch {
+            settingsRepository.updateSettings {
+                it.copy(
+                    cloudSyncEnabled = enabled,
+                    encryptCloudMemory = encryptCloud
+                )
+            }
+            agentManager.securityManager.refreshAudit()
+            if (enabled) {
+                if (!d1CloudMemoryClient.isUserSignedIn()) {
+                    _statusBanner.value = "Cloud sync enabled — sign in with Google to sync encrypted memories to Cloudflare D1."
+                } else {
+                    syncCloudMemoryNow()
+                }
+            } else {
+                _cloudSyncLastInfo.value = null
+                _statusBanner.value = "Cloud memory sync disabled. Memories stay local on device."
+            }
+        }
+    }
+
+    fun syncCloudMemoryNow() {
+        val current = settings.value
+        if (!current.cloudSyncEnabled) {
+            _statusBanner.value = "Enable Cloud Sync first to upload encrypted memories."
+            return
+        }
+        if (!d1CloudMemoryClient.isUserSignedIn()) {
+            _statusBanner.value = "Google Sign-In required before syncing to Cloudflare D1."
+            return
+        }
+        if (!isOnline.value) {
+            _statusBanner.value = "Device is offline. Local memories remain queued for sync."
+            return
+        }
+        viewModelScope.launch {
+            _cloudSyncInFlight.value = true
+            _cloudSyncLastError.value = null
+            try {
+                val health = agentManager.modelRouter.testWorkerHealth(current.workerEndpoint, current.workerAuthToken)
+                if (health.isFailure) {
+                    val err = health.exceptionOrNull()?.message ?: "Worker check failed"
+                    _cloudSyncLastError.value = err
+                    _statusBanner.value = err
+                    return@launch
+                }
+                val snap = agentManager.modelRouter.workerHealthSnapshotFlow.value
+                if (!snap.d1DatabaseConnected) {
+                    val err = "Cloudflare Worker D1 database binding (DB) is not active."
+                    _cloudSyncLastError.value = err
+                    _statusBanner.value = err
+                    return@launch
+                }
+                val pushRes = memoryManager.syncPendingMemoriesToCloud(current.workerEndpoint, current.workerAuthToken)
+                pushRes.fold(
+                    onSuccess = { pushed ->
+                        _cloudSyncLastInfo.value = if (pushed > 0) "Synced $pushed item(s)" else "Up to date"
+                        _statusBanner.value = if (pushed > 0) {
+                            "Synced $pushed encrypted memory item(s) to Cloudflare D1."
+                        } else {
+                            "Cloudflare D1 memory is up to date."
+                        }
+                    },
+                    onFailure = { err ->
+                        val msg = err.message ?: "Cloud memory sync failed."
+                        _cloudSyncLastError.value = msg
+                        _statusBanner.value = msg
+                    }
+                )
+            } finally {
+                _cloudSyncInFlight.value = false
+            }
+        }
+    }
+
+    fun pullCloudMemoriesNow() {
+        val current = settings.value
+        if (!current.cloudSyncEnabled) {
+            _statusBanner.value = "Enable Cloud Sync first to restore memories from Cloudflare D1."
+            return
+        }
+        if (!d1CloudMemoryClient.isUserSignedIn()) {
+            _statusBanner.value = "Google Sign-In required to restore cloud memories."
+            return
+        }
+        if (!isOnline.value) {
+            _statusBanner.value = "Device is offline. Connect to restore from Cloudflare D1."
+            return
+        }
+        viewModelScope.launch {
+            _cloudSyncInFlight.value = true
+            _cloudSyncLastError.value = null
+            try {
+                val health = agentManager.modelRouter.testWorkerHealth(current.workerEndpoint, current.workerAuthToken)
+                if (health.isFailure) {
+                    val err = health.exceptionOrNull()?.message ?: "Worker check failed"
+                    _cloudSyncLastError.value = err
+                    _statusBanner.value = err
+                    return@launch
+                }
+                val snap = agentManager.modelRouter.workerHealthSnapshotFlow.value
+                if (!snap.d1DatabaseConnected) {
+                    val err = "Cloudflare Worker D1 database binding (DB) is not active."
+                    _cloudSyncLastError.value = err
+                    _statusBanner.value = err
+                    return@launch
+                }
+                val pullRes = memoryManager.pullCloudMemories(current.workerEndpoint, current.workerAuthToken)
+                pullRes.fold(
+                    onSuccess = { imported ->
+                        _cloudSyncLastInfo.value = "Restored $imported item(s)"
+                        _statusBanner.value = if (imported > 0) {
+                            "Restored $imported cloud memory item(s) from Cloudflare D1."
+                        } else {
+                            "No newer cloud memory items found."
+                        }
+                    },
+                    onFailure = { err ->
+                        val msg = err.message ?: "Cloud restore failed."
+                        _cloudSyncLastError.value = msg
+                        _statusBanner.value = msg
+                    }
+                )
+            } finally {
+                _cloudSyncInFlight.value = false
+            }
+        }
+    }
+
+    fun onGoogleSignInResult(success: Boolean, message: String? = null) {
+        viewModelScope.launch {
+            agentManager.securityManager.refreshAudit()
+            if (success) {
+                _cloudSyncLastError.value = null
+                val email = d1CloudMemoryClient.signedInEmail()
+                _statusBanner.value = if (email != null) "Signed in as $email." else "Signed in with Google."
+                if (settings.value.cloudSyncEnabled) {
+                    syncCloudMemoryNow()
+                }
+            } else if (!message.isNullOrBlank()) {
+                _statusBanner.value = message
+            }
+        }
+    }
+
+    fun onGoogleSignedOut() {
+        viewModelScope.launch {
+            _cloudSyncLastError.value = null
+            _cloudSyncLastInfo.value = null
+            agentManager.securityManager.refreshAudit()
+            _statusBanner.value = "Signed out of Google. Cloud sync paused; local memories remain intact."
         }
     }
 

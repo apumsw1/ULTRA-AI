@@ -27,11 +27,15 @@ import java.util.UUID
  *    "remember" items persist locally in Room with optional AES-256-GCM encryption via MemoryCrypto.
  *    PrivacyGuard strictly blocks passwords, OTPs, API tokens, and SMS/notification sources.
  */
+import com.ultra.assistant.data.UltraSettings
+import kotlinx.coroutines.flow.first
+
 class MemoryManager(
     context: Context,
     private val settingsRepository: LocalSettingsRepository = LocalSettingsRepository(context),
     @Suppress("UNUSED_PARAMETER")
-    private val cloudSync: CloudSyncRepository? = null
+    private val cloudSync: CloudSyncRepository? = null,
+    private val d1CloudMemoryClient: D1CloudMemoryClient? = null
 ) {
     private val db = UltraDatabase.getInstance(context)
     private val memoryDao = db.memoryDao()
@@ -201,6 +205,30 @@ class MemoryManager(
             pinned = pinned || (existingMatch?.pinned == true)
         )
         memoryDao.upsert(entity)
+
+        val settings = runCatching { settingsRepository.settingsFlow.first() }.getOrNull()
+        val syncAllowed = settings?.cloudSyncEnabled == true || settingsRepository.cloudSyncEnabled()
+        if (syncAllowed && d1CloudMemoryClient?.isUserSignedIn() == true) {
+            val baseUrl = settings?.workerEndpoint ?: settingsRepository.workerEndpoint()
+            val workerToken = settings?.workerAuthToken.orEmpty()
+            val encryptForCloud = settings?.encryptCloudMemory ?: settingsRepository.encryptCloudMemory()
+            val payloadContent = if (encryptForCloud) MemoryCrypto.encrypt(safeContent) else safeContent
+            val syncResult = runCatching {
+                d1CloudMemoryClient.saveSnapshot(
+                    baseUrl = baseUrl,
+                    workerAuthToken = workerToken,
+                    id = entity.id,
+                    category = entity.category,
+                    title = entity.title,
+                    content = payloadContent,
+                    encrypted = encryptForCloud,
+                    ttlDays = ttlDays
+                )
+            }.getOrElse { Result.failure(it) }
+            if (syncResult.isSuccess) {
+                runCatching { memoryDao.upsert(entity.copy(syncedToCloud = true)) }
+            }
+        }
         return true
     }
 
@@ -286,6 +314,16 @@ class MemoryManager(
             hay.contains(clean) || (tokens.isNotEmpty() && tokens.all { hay.contains(it) })
         }
         removed += (beforeRam - _ephemeralMemories.value.size)
+        if (removed > 0 && settingsRepository.cloudSyncEnabled() && d1CloudMemoryClient?.isUserSignedIn() == true) {
+            val settings = runCatching { settingsRepository.settingsFlow.first() }.getOrNull()
+            runCatching {
+                d1CloudMemoryClient.deleteSnapshot(
+                    baseUrl = settings?.workerEndpoint ?: settingsRepository.workerEndpoint(),
+                    workerAuthToken = settings?.workerAuthToken.orEmpty(),
+                    query = query
+                )
+            }
+        }
         return removed
     }
 
@@ -303,15 +341,148 @@ class MemoryManager(
     suspend fun deleteMemory(id: String) {
         _ephemeralMemories.value = _ephemeralMemories.value.filterNot { it.id == id }
         runCatching { memoryDao.deleteById(id) }
+        if (!id.startsWith("tmp_") && settingsRepository.cloudSyncEnabled() && d1CloudMemoryClient?.isUserSignedIn() == true) {
+            val settings = runCatching { settingsRepository.settingsFlow.first() }.getOrNull()
+            runCatching {
+                d1CloudMemoryClient.deleteSnapshot(
+                    baseUrl = settings?.workerEndpoint ?: settingsRepository.workerEndpoint(),
+                    workerAuthToken = settings?.workerAuthToken.orEmpty(),
+                    id = id
+                )
+            }
+        }
     }
 
     suspend fun clearAllMemories() {
         _ephemeralMemories.value = emptyList()
         runCatching { memoryDao.clearAll() }
+        if (settingsRepository.cloudSyncEnabled() && d1CloudMemoryClient?.isUserSignedIn() == true) {
+            val settings = runCatching { settingsRepository.settingsFlow.first() }.getOrNull()
+            runCatching {
+                d1CloudMemoryClient.clearAllSnapshots(
+                    baseUrl = settings?.workerEndpoint ?: settingsRepository.workerEndpoint(),
+                    workerAuthToken = settings?.workerAuthToken.orEmpty()
+                )
+            }
+        }
     }
 
     suspend fun purgeExpiredMemories(): Int {
         return runCatching { memoryDao.purgeExpired(System.currentTimeMillis()) }.getOrDefault(0)
+    }
+
+    suspend fun pendingCloudSyncCount(): Int {
+        val now = System.currentTimeMillis()
+        return runCatching {
+            memoryDao.getActiveMemories(now, 200).count { !it.syncedToCloud }
+        }.getOrDefault(0)
+    }
+
+    suspend fun syncPendingMemoriesToCloud(
+        baseUrl: String,
+        workerToken: String
+    ): Result<Int> {
+        val client = d1CloudMemoryClient
+            ?: return Result.failure(IllegalStateException("Cloud memory client unavailable"))
+        val settings = runCatching { settingsRepository.settingsFlow.first() }.getOrNull()
+        val syncEnabled = settings?.cloudSyncEnabled ?: settingsRepository.cloudSyncEnabled()
+        if (!syncEnabled) {
+            return Result.success(0)
+        }
+        if (!client.isUserSignedIn()) {
+            return Result.failure(IllegalStateException("Google Sign-In required for Cloudflare D1 sync."))
+        }
+        val effectiveUrl = UltraSettings.normalizeWorkerEndpoint(baseUrl)
+        val now = System.currentTimeMillis()
+        val encryptForCloud = settings?.encryptCloudMemory ?: settingsRepository.encryptCloudMemory()
+        val defaultTtl = settings?.memoryTtlDays ?: settingsRepository.memoryTtlDays()
+        val pending = memoryDao.getActiveMemories(now, 100).filter { !it.syncedToCloud }
+        var syncedCount = 0
+        for (row in pending) {
+            val plain = decryptRecordIfNeeded(row)
+            if (!PrivacyGuard.isEligibleForAutoMemory("user", plain.content)) continue
+            val safeTitle = PrivacyGuard.redact(plain.title).trim().take(80).ifBlank { "Memory" }
+            val safeContent = PrivacyGuard.redact(plain.content).trim().take(500)
+            if (safeContent.isBlank()) continue
+            val payloadContent = if (encryptForCloud) MemoryCrypto.encrypt(safeContent) else safeContent
+            val ttlDays = if (row.expiresAtMillis <= 0L) 0 else ((row.expiresAtMillis - now) / 86_400_000L).toInt().coerceIn(1, 365)
+            val res = client.saveSnapshot(
+                baseUrl = effectiveUrl,
+                workerAuthToken = workerToken,
+                id = row.id,
+                category = row.category,
+                title = safeTitle,
+                content = payloadContent,
+                encrypted = encryptForCloud,
+                ttlDays = if (row.expiresAtMillis > 0L) ttlDays else defaultTtl
+            )
+            if (res.isFailure) {
+                return Result.failure(res.exceptionOrNull() ?: IllegalStateException("Cloud sync failed"))
+            }
+            memoryDao.upsert(row.copy(syncedToCloud = true))
+            syncedCount++
+        }
+        return Result.success(syncedCount)
+    }
+
+    suspend fun pullCloudMemories(
+        baseUrl: String,
+        workerToken: String
+    ): Result<Int> {
+        val client = d1CloudMemoryClient
+            ?: return Result.failure(IllegalStateException("Cloud memory client unavailable"))
+        if (!client.isUserSignedIn()) {
+            return Result.failure(IllegalStateException("Google Sign-In required for Cloudflare D1 pull."))
+        }
+        val effectiveUrl = UltraSettings.normalizeWorkerEndpoint(baseUrl)
+        val listRes = client.listSnapshots(effectiveUrl, workerToken)
+        if (listRes.isFailure) {
+            return Result.failure(listRes.exceptionOrNull() ?: IllegalStateException("Cloud pull failed"))
+        }
+        val snapshots = listRes.getOrDefault(emptyList())
+        val now = System.currentTimeMillis()
+        val encryptLocal = settingsRepository.encryptLongTermMemory()
+        var imported = 0
+        for (snap in snapshots) {
+            val decrypted = if (snap.contentRedacted.startsWith("ENCv1:")) {
+                MemoryCrypto.decrypt(snap.contentRedacted)
+            } else {
+                snap.contentRedacted
+            }
+            if (decrypted == "[Encrypted on another device]" || !PrivacyGuard.isEligibleForAutoMemory("user", decrypted)) {
+                continue
+            }
+            val safeContent = PrivacyGuard.redact(decrypted).trim().take(500)
+            if (safeContent.isBlank()) continue
+            val existing = memoryDao.getById(snap.id)
+            if (existing == null || snap.updatedAtMillis > existing.updatedAtMillis) {
+                val stored = if (encryptLocal) MemoryCrypto.encrypt(safeContent) else safeContent
+                val vectorStr = MemorySemanticIndex.serializeVector(
+                    MemorySemanticIndex.embed("${snap.title} $safeContent")
+                )
+                memoryDao.upsert(
+                    MemoryRecordEntity(
+                        id = snap.id,
+                        category = snap.category,
+                        title = PrivacyGuard.redact(snap.title).trim().take(80).ifBlank { "Memory" },
+                        content = stored,
+                        createdAtMillis = existing?.createdAtMillis ?: snap.updatedAtMillis,
+                        expiresAtMillis = snap.expiresAtMillis,
+                        syncedToCloud = true,
+                        importance = existing?.importance ?: 6,
+                        accessCount = existing?.accessCount ?: 1,
+                        lastAccessedMillis = now,
+                        updatedAtMillis = snap.updatedAtMillis,
+                        embeddingVector = vectorStr,
+                        encrypted = encryptLocal,
+                        confidence = 0.9f,
+                        pinned = existing?.pinned ?: false
+                    )
+                )
+                imported++
+            }
+        }
+        return Result.success(imported)
     }
 
     suspend fun exportMemoriesJson(): String {

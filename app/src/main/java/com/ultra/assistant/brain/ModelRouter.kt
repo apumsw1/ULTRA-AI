@@ -71,6 +71,8 @@ data class WorkerHealthSnapshot(
     val geminiConnected: Boolean = false,
     val workersAiConnected: Boolean = false,
     val openaiConnected: Boolean = false,
+    val d1DatabaseConnected: Boolean = false,
+    val cloudMemoryReady: Boolean = false,
     val version: String = "",
     val statusMessage: String = ""
 )
@@ -945,6 +947,8 @@ Instructions:
                 throw err
             }
 
+            var d1Connected = false
+            var cloudMemoryReady = false
             val statusReqBuilder = Request.Builder().url(statusUrl).get()
             attachWorkerHeaders(statusReqBuilder, effectiveToken)
             httpClient.newCall(statusReqBuilder.build()).execute().use { authResponse ->
@@ -966,6 +970,9 @@ Instructions:
                 }
                 val authJson = runCatching { JSONObject(authRaw) }.getOrNull()
                 val verified = authJson?.optBoolean("ok", true) ?: true
+                val bindings = authJson?.optJSONObject("bindings")
+                d1Connected = bindings?.optBoolean("d1Database", false) ?: false
+                cloudMemoryReady = bindings?.optBoolean("cloudMemoryReady", false) ?: false
                 if (!verified) {
                     val errMsg = sanitizeOnlineError(authJson.optString("error", "Authentication verification failed"))
                     _workerHealthSnapshot.value = WorkerHealthSnapshot(
@@ -976,6 +983,8 @@ Instructions:
                         geminiConnected = geminiReady,
                         workersAiConnected = aiReady,
                         openaiConnected = openAiReady,
+                        d1DatabaseConnected = d1Connected,
+                        cloudMemoryReady = cloudMemoryReady,
                         version = version,
                         statusMessage = errMsg
                     )
@@ -983,7 +992,7 @@ Instructions:
                 }
             }
 
-            val summary = "v$version, Status=$statusText, Auth=Verified, AI=$aiReady, Gemini=$geminiReady, OpenAI=$openAiReady"
+            val summary = "v$version, Status=$statusText, Auth=Verified, AI=$aiReady, Gemini=$geminiReady, OpenAI=$openAiReady, D1=$d1Connected"
             _workerHealthSnapshot.value = WorkerHealthSnapshot(
                 checked = true,
                 workerConnected = true,
@@ -992,6 +1001,8 @@ Instructions:
                 geminiConnected = geminiReady,
                 workersAiConnected = aiReady,
                 openaiConnected = openAiReady,
+                d1DatabaseConnected = d1Connected,
+                cloudMemoryReady = cloudMemoryReady,
                 version = version,
                 statusMessage = "Health OK • Auth Verified ($summary)"
             )
@@ -1241,13 +1252,13 @@ $userMessage
             if (!firebaseReady) return
             val idToken = runCatching {
                 val user = FirebaseAuth.getInstance().currentUser ?: return@runCatching null
-                withTimeoutOrNull(350L) { user.getIdToken(false).await() }?.token
+                withTimeoutOrNull(1500L) { user.getIdToken(false).await() }?.token
             }.getOrNull()
             if (!idToken.isNullOrBlank()) {
                 reqBuilder.header("X-Firebase-Auth", idToken)
             }
             val appCheckToken = runCatching {
-                withTimeoutOrNull(350L) { FirebaseAppCheck.getInstance().getAppCheckToken(false).await() }?.token
+                withTimeoutOrNull(1500L) { FirebaseAppCheck.getInstance().getAppCheckToken(false).await() }?.token
             }.getOrNull()
             if (!appCheckToken.isNullOrBlank()) {
                 reqBuilder.header("X-Firebase-AppCheck", appCheckToken)

@@ -12,20 +12,23 @@ GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
 CF_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct"
 RATE_LIMIT_PER_MIN = "45"
+FIREBASE_PROJECT_ID = "gen-lang-client-0969619410"
+REQUIRE_FIREBASE_AUTH = "false"
 
 # Cloudflare Workers AI binding (Free Plan compatible — runs Llama/Mistral/Whisper on Cloudflare edge)
 [ai]
 binding = "AI"
 
-# Optional Cloudflare D1 SQLite database binding (Free Plan compatible)
-# Uncomment and set database_id after running:
+# Cloudflare D1 SQLite database binding (Free Plan compatible)
+# Create the database and apply migrations once via:
 #   npx wrangler d1 create ultra_ai_db
 #   npx wrangler d1 migrations apply ultra_ai_db --remote
-# [[d1_databases]]
-# binding = "DB"
-# database_name = "ultra_ai_db"
-# database_id = "<your-d1-database-id>"
-# migrations_dir = "migrations"
+# Then replace REPLACE_WITH_REAL_D1_DATABASE_ID with the UUID returned by Cloudflare.
+[[d1_databases]]
+binding = "DB"
+database_name = "ultra_ai_db"
+database_id = "REPLACE_WITH_REAL_D1_DATABASE_ID"
+migrations_dir = "migrations"
 
 # Optional Cloudflare KV namespace binding for per-IP rate limiting (Free Plan compatible)
 # Uncomment and set id after running:
@@ -39,8 +42,7 @@ binding = "AI"
 #   npx wrangler secret put GEMINI_API_KEY
 #   npx wrangler secret put OPENAI_API_KEY
 #
-# Optional progressive Firebase JWT/App Check verification (non-breaking; disabled by default):
-#   FIREBASE_PROJECT_ID = "<firebase-project-id>"
-#   REQUIRE_FIREBASE_AUTH = "false"
+# Optional strict Firebase enforcement flags:
+#   REQUIRE_FIREBASE_AUTH = "false" (NOTE: POST /api/memory ALWAYS requires verified Firebase Auth UID)
 #   REQUIRE_FIREBASE_APP_CHECK = "false"
 

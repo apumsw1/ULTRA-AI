@@ -20,9 +20,12 @@ import com.ultra.assistant.data.LocalSettingsRepository
 import com.ultra.assistant.data.NetworkMonitor
 import com.ultra.assistant.data.UltraSettings
 import com.ultra.assistant.data.VoiceGender
+import com.ultra.assistant.voice.VoiceAudioController
+import com.ultra.assistant.voice.VoiceAudioMath
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -37,9 +40,23 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "ModelRouter"
+
+data class TtsAudioPayload(
+    val pcmBytes: ByteArray,
+    val sampleRate: Int = 24_000
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is TtsAudioPayload) return false
+        return sampleRate == other.sampleRate && pcmBytes.contentEquals(other.pcmBytes)
+    }
+
+    override fun hashCode(): Int = 31 * pcmBytes.contentHashCode() + sampleRate
+}
 
 class ModelRouter(
     private val settingsRepository: LocalSettingsRepository,
@@ -59,6 +76,9 @@ class ModelRouter(
 
     private val _lastStreamProvider = MutableStateFlow("Online • Gemini")
     val lastStreamProviderFlow: StateFlow<String> = _lastStreamProvider.asStateFlow()
+
+    private val _lastUsedProvider = MutableStateFlow("Auto")
+    val lastUsedProviderFlow: StateFlow<String> = _lastUsedProvider.asStateFlow()
 
     @Volatile
     private var firebaseAiRejectedForSession: Boolean = false
@@ -82,9 +102,9 @@ class ModelRouter(
     }
 
     fun shouldAttemptNeuralSpeech(mode: AiProviderMode): Boolean {
-        val workerEligible = mode != AiProviderMode.FIREBASE_AI && !workerTtsUnavailableForSession
+        val workerEligible = !workerTtsUnavailableForSession
         val firebaseReady = runCatching { FirebaseApp.getInstance() }.isSuccess
-        val firebaseEligible = mode != AiProviderMode.CLOUDFLARE_WORKER &&
+        val firebaseEligible = (mode == AiProviderMode.AUTO || mode == AiProviderMode.GEMINI) &&
             firebaseReady &&
             !firebaseAiRejectedForSession &&
             !firebaseNeuralTtsRejectedForSession
@@ -170,7 +190,7 @@ class ModelRouter(
         text: String,
         voiceGender: VoiceGender,
         languageHint: String = "Auto"
-    ): Result<ByteArray> {
+    ): Result<TtsAudioPayload> {
         val cleanText = text.trim().take(900)
         if (cleanText.isBlank()) {
             return Result.failure(IllegalArgumentException("Empty speech text"))
@@ -180,9 +200,11 @@ class ModelRouter(
         }
         val settings = settingsRepository.settingsFlow.first()
         val firebaseReady = runCatching { FirebaseApp.getInstance() }.isSuccess
+        val preferFirebaseTts = settings.aiProviderMode == AiProviderMode.AUTO ||
+            settings.aiProviderMode == AiProviderMode.GEMINI
 
-        // 1. Try Firebase AI neural TTS (gemini-3.1-flash-tts-preview) first in AUTO or FIREBASE_AI mode
-        if (settings.aiProviderMode != AiProviderMode.CLOUDFLARE_WORKER &&
+        // 1. Try Firebase AI neural TTS (gemini-3.8-flash-tts) first in AUTO or GEMINI mode
+        if (preferFirebaseTts &&
             firebaseReady &&
             !firebaseAiRejectedForSession &&
             !firebaseNeuralTtsRejectedForSession
@@ -193,17 +215,24 @@ class ModelRouter(
                 val response = withTimeout(25_000L) {
                     model.generateContent(prompt)
                 }
-                val pcmBytes = response.candidates
+                val audioPart = response.candidates
                     .firstOrNull()
                     ?.content
                     ?.parts
                     ?.filterIsInstance<InlineDataPart>()
                     ?.firstOrNull()
-                    ?.inlineData
-                if (pcmBytes == null || pcmBytes.isEmpty()) {
+                val rawPcm = audioPart?.inlineData
+                if (rawPcm == null || rawPcm.isEmpty()) {
                     Result.failure(IllegalStateException("Empty Gemini TTS audio"))
                 } else {
-                    Result.success(pcmBytes)
+                    val mimeRate = Regex("rate=(\\d{4,5})", RegexOption.IGNORE_CASE)
+                        .find(audioPart.mimeType)
+                        ?.groupValues
+                        ?.getOrNull(1)
+                        ?.toIntOrNull()
+                        ?: VoiceAudioController.GEMINI_TTS_SAMPLE_RATE
+                    val (cleanPcm, resolvedRate) = VoiceAudioMath.unwrapWavIfPresent(rawPcm, mimeRate)
+                    Result.success(TtsAudioPayload(cleanPcm, resolvedRate))
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -211,22 +240,28 @@ class ModelRouter(
                 if (isAuthOrAppCheckError(e)) {
                     firebaseNeuralTtsRejectedForSession = true
                 }
-                Log.w(TAG, "Gemini neural TTS unavailable, checking fallback", e)
+                Log.w(TAG, "Gemini neural TTS unavailable, checking Worker /api/tts fallback", e)
                 Result.failure(IllegalStateException(sanitizeOnlineError(e.localizedMessage ?: "Neural TTS failed")))
             }
-            if (firebaseTts.isSuccess || settings.aiProviderMode == AiProviderMode.FIREBASE_AI) {
+            if (firebaseTts.isSuccess) {
                 return firebaseTts
             }
         }
 
-        // 2. Fallback (or direct route in CLOUDFLARE_WORKER mode) to Cloudflare Worker /api/tts
-        if (settings.aiProviderMode != AiProviderMode.FIREBASE_AI && !workerTtsUnavailableForSession) {
+        // 2. Fallback (or direct route in OPENAI / CLOUDFLARE_WORKER mode) to Cloudflare Worker /api/tts
+        if (!workerTtsUnavailableForSession) {
+            val ttsProvider = when (settings.aiProviderMode) {
+                AiProviderMode.OPENAI -> "openai"
+                AiProviderMode.GEMINI -> "gemini"
+                else -> "auto"
+            }
             return synthesizeViaCloudflareWorker(
                 baseUrl = settings.workerEndpoint,
                 authToken = settings.workerAuthToken,
                 text = cleanText,
                 gender = voiceGender,
-                languageHint = languageHint
+                languageHint = languageHint,
+                providerKey = ttsProvider
             )
         }
 
@@ -238,8 +273,9 @@ class ModelRouter(
         authToken: String,
         text: String,
         gender: VoiceGender,
-        languageHint: String
-    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        languageHint: String,
+        providerKey: String = "auto"
+    ): Result<TtsAudioPayload> = withContext(Dispatchers.IO) {
         try {
             val endpoint = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/api/tts")
             val effectiveToken = UltraSettings.resolveWorkerAuthToken(authToken)
@@ -247,6 +283,7 @@ class ModelRouter(
                 put("text", text)
                 put("gender", gender.name)
                 put("language", languageHint)
+                put("provider", providerKey)
             }
             val reqBuilder = Request.Builder()
                 .url(endpoint)
@@ -257,7 +294,7 @@ class ModelRouter(
             httpClient.newCall(reqBuilder.build()).execute().use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    if (response.code in setOf(401, 404, 405, 501, 503)) {
+                    if (response.code in setOf(401, 403, 404, 405, 501, 503)) {
                         workerTtsUnavailableForSession = true
                     }
                     return@withContext Result.failure(IllegalStateException(parseWorkerError(response.code, raw)))
@@ -265,16 +302,22 @@ class ModelRouter(
                 val obj = JSONObject(raw)
                 val audioB64 = obj.optString("audioBase64", "").trim()
                 if (!obj.optBoolean("ok", true) || audioB64.isBlank()) {
-                    if (obj.optBoolean("fallback", false)) {
+                    val errorType = obj.optString("errorType", "")
+                    if (obj.optBoolean("fallback", false) &&
+                        errorType in setOf("config", "auth", "unsupported")
+                    ) {
                         workerTtsUnavailableForSession = true
                     }
                     return@withContext Result.failure(IllegalStateException("Worker TTS empty"))
                 }
-                val bytes = Base64.decode(audioB64, Base64.DEFAULT)
-                if (bytes.isEmpty()) {
+                val decoded = Base64.decode(audioB64, Base64.DEFAULT)
+                if (decoded.isEmpty()) {
                     Result.failure(IllegalStateException("Decoded TTS empty"))
                 } else {
-                    Result.success(bytes)
+                    val hintRate = obj.optInt("sampleRate", VoiceAudioController.GEMINI_TTS_SAMPLE_RATE)
+                        .coerceIn(8_000, 48_000)
+                    val (cleanPcm, resolvedRate) = VoiceAudioMath.unwrapWavIfPresent(decoded, hintRate)
+                    Result.success(TtsAudioPayload(cleanPcm, resolvedRate))
                 }
             }
         } catch (e: CancellationException) {
@@ -298,28 +341,24 @@ class ModelRouter(
         }
         val settings = settingsRepository.settingsFlow.first()
         val firebaseReady = runCatching { FirebaseApp.getInstance() }.isSuccess
+        val preferFirebase = settings.aiProviderMode == AiProviderMode.AUTO ||
+            settings.aiProviderMode == AiProviderMode.GEMINI
 
-        // In AUTO or FIREBASE_AI, prioritize Firebase AI Logic (Gemini) multilingual transcription first
-        if (settings.aiProviderMode != AiProviderMode.CLOUDFLARE_WORKER &&
-            firebaseReady &&
-            !firebaseAiRejectedForSession
-        ) {
+        // In AUTO or GEMINI, prioritize Firebase AI Logic multilingual transcription first, falling back to Worker
+        if (preferFirebase && firebaseReady && !firebaseAiRejectedForSession) {
             val firebaseRes = transcribeViaFirebaseAi(wavBytes, languageHint)
-            if (firebaseRes.isSuccess || settings.aiProviderMode == AiProviderMode.FIREBASE_AI) {
+            if (firebaseRes.isSuccess) {
                 return firebaseRes
             }
         }
 
-        return if (settings.aiProviderMode != AiProviderMode.FIREBASE_AI) {
-            transcribeViaCloudflareWorker(
-                baseUrl = settings.workerEndpoint,
-                authToken = settings.workerAuthToken,
-                wavBytes = wavBytes,
-                languageHint = languageHint
-            )
-        } else {
-            Result.failure(IllegalStateException("Online speech transcription unavailable"))
-        }
+        return transcribeViaCloudflareWorker(
+            baseUrl = settings.workerEndpoint,
+            authToken = settings.workerAuthToken,
+            wavBytes = wavBytes,
+            languageHint = languageHint,
+            providerKey = settings.aiProviderMode.workerProviderKey
+        )
     }
 
     private suspend fun transcribeViaFirebaseAi(
@@ -366,7 +405,8 @@ class ModelRouter(
         baseUrl: String,
         authToken: String,
         wavBytes: ByteArray,
-        languageHint: String
+        languageHint: String,
+        providerKey: String = "auto"
     ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
         try {
             val endpoint = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/api/transcribe")
@@ -376,6 +416,7 @@ class ModelRouter(
                 put("audioBase64", audioB64)
                 put("mimeType", "audio/wav")
                 put("language", languageHint)
+                put("provider", providerKey)
             }
             val reqBuilder = Request.Builder()
                 .url(endpoint)
@@ -541,7 +582,8 @@ Instructions:
         awarenessContext: String = ""
     ): Result<Pair<String, ReasoningDecision>> {
         return when (mode) {
-            AiProviderMode.CLOUDFLARE_WORKER -> {
+            AiProviderMode.CLOUDFLARE_WORKER,
+            AiProviderMode.OPENAI -> {
                 callCloudflareWorkerAgent(
                     baseUrl = workerUrl,
                     authToken = workerToken,
@@ -553,12 +595,11 @@ Instructions:
                     languageLabel = languageLabel,
                     personalityDirective = personalityDirective,
                     memoryContext = memoryContext,
-                    awarenessContext = awarenessContext
+                    awarenessContext = awarenessContext,
+                    providerKey = mode.workerProviderKey
                 )
             }
-            AiProviderMode.FIREBASE_AI -> {
-                callFirebaseAiPlanner(effectiveModel, timeoutMs, prompt)
-            }
+            AiProviderMode.GEMINI,
             AiProviderMode.AUTO -> {
                 val firebaseReady = runCatching { FirebaseApp.getInstance() }.isSuccess
                 if (firebaseReady && !firebaseAiRejectedForSession) {
@@ -580,7 +621,8 @@ Instructions:
                         languageLabel = languageLabel,
                         personalityDirective = personalityDirective,
                         memoryContext = memoryContext,
-                        awarenessContext = awarenessContext
+                        awarenessContext = awarenessContext,
+                        providerKey = mode.workerProviderKey
                     ).recoverCatching { gwErr ->
                         val fbErr = firebaseRes.exceptionOrNull()?.message ?: "Firebase AI unavailable"
                         throw IllegalStateException("Online AI unavailable ($fbErr; Worker: ${gwErr.message})")
@@ -597,7 +639,8 @@ Instructions:
                     languageLabel = languageLabel,
                     personalityDirective = personalityDirective,
                     memoryContext = memoryContext,
-                    awarenessContext = awarenessContext
+                    awarenessContext = awarenessContext,
+                    providerKey = mode.workerProviderKey
                 )
             }
         }
@@ -626,6 +669,7 @@ Instructions:
             val rawJson = response.text ?: return Result.failure(IllegalStateException("Gemini returned an empty response."))
             val decision = parseDecisionJson(rawJson)
             val label = "Online • $configuredModel"
+            _lastUsedProvider.value = "Gemini ($configuredModel)"
             _onlineDiagnostic.value = "Connected ($label)"
             Result.success(label to decision)
         } catch (e: TimeoutCancellationException) {
@@ -657,67 +701,109 @@ Instructions:
         languageLabel: String,
         personalityDirective: String = "",
         memoryContext: String = "",
-        awarenessContext: String = ""
+        awarenessContext: String = "",
+        providerKey: String = "auto"
     ): Result<Pair<String, ReasoningDecision>> = withContext(Dispatchers.IO) {
-        try {
-            val endpoint = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/api/voice")
-            val effectiveToken = UltraSettings.resolveWorkerAuthToken(authToken)
-            val historyArray = JSONArray().apply {
-                history.takeLast(10).forEach { (role, content) ->
-                    put(JSONObject().put("role", role).put("content", content.take(1500)))
+        val trimmedMessage = userMessage.trim()
+        val dedupedHistory = history
+            .takeLast(10)
+            .let { list ->
+                val last = list.lastOrNull()
+                if (last != null &&
+                    last.first.equals("user", ignoreCase = true) &&
+                    last.second.trim() == trimmedMessage
+                ) {
+                    list.dropLast(1)
+                } else {
+                    list
                 }
             }
-            val bodyJson = JSONObject().apply {
-                put("message", userMessage)
-                put("prompt", userMessage)
-                put("provider", "auto")
-                put("model", effectiveModel)
-                put("language", languageLabel)
-                put("history", historyArray)
-                put("tools", toolCatalogJson)
-                if (screenContext.isNotBlank()) {
-                    put("screenContext", screenContext)
-                }
-                if (personalityDirective.isNotBlank()) {
-                    put("personality", personalityDirective)
-                }
-                if (memoryContext.isNotBlank() && memoryContext != "None") {
-                    put("memoryContext", memoryContext)
-                }
-                if (awarenessContext.isNotBlank()) {
-                    put("awarenessContext", awarenessContext)
-                }
+        val endpoint = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/api/voice")
+        val effectiveToken = UltraSettings.resolveWorkerAuthToken(authToken)
+        val historyArray = JSONArray().apply {
+            dedupedHistory.forEach { (role, content) ->
+                put(JSONObject().put("role", role).put("content", content.take(1500)))
             }
-            val bodyStr = bodyJson.toString()
-            val reqBuilder = Request.Builder()
-                .url(endpoint)
-                .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            if (effectiveToken.isNotBlank()) {
-                reqBuilder.header("Authorization", "Bearer $effectiveToken")
-            }
-            httpClient.newCall(reqBuilder.build()).execute().use { response ->
-                val raw = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val friendlyErr = parseWorkerError(response.code, raw)
-                    _onlineDiagnostic.value = friendlyErr
-                    return@withContext Result.failure(IllegalStateException(friendlyErr))
-                }
-                val parsed = parseWorkerAgentResponse(raw)
-                parsed.onSuccess { (label, _) ->
-                    _onlineDiagnostic.value = "Connected ($label)"
-                }.onFailure { err ->
-                    _onlineDiagnostic.value = sanitizeOnlineError(err.message ?: "Gateway error")
-                }
-                return@withContext parsed
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val msg = sanitizeOnlineError("Cloudflare Worker unreachable: ${e.message ?: "network error"}")
-            _onlineDiagnostic.value = msg
-            Log.w(TAG, msg)
-            Result.failure(IllegalStateException(msg))
         }
+        val bodyJson = JSONObject().apply {
+            put("message", userMessage)
+            put("prompt", userMessage)
+            put("provider", providerKey.ifBlank { "auto" })
+            put("model", effectiveModel)
+            put("language", languageLabel)
+            put("history", historyArray)
+            put("tools", toolCatalogJson)
+            if (screenContext.isNotBlank()) {
+                put("screenContext", screenContext)
+            }
+            if (personalityDirective.isNotBlank()) {
+                put("personality", personalityDirective)
+            }
+            if (memoryContext.isNotBlank() && memoryContext != "None") {
+                put("memoryContext", memoryContext)
+            }
+            if (awarenessContext.isNotBlank()) {
+                put("awarenessContext", awarenessContext)
+            }
+        }
+        val bodyStr = bodyJson.toString()
+
+        var attempt = 0
+        val maxAttempts = 2 // 1 initial attempt + 1 bounded retry strictly for transient network/5xx errors
+        while (attempt < maxAttempts) {
+            attempt++
+            try {
+                val reqBuilder = Request.Builder()
+                    .url(endpoint)
+                    .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                if (effectiveToken.isNotBlank()) {
+                    reqBuilder.header("Authorization", "Bearer $effectiveToken")
+                }
+                httpClient.newCall(reqBuilder.build()).execute().use { response ->
+                    val raw = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val transientStatus = response.code in setOf(500, 502, 504)
+                        if (transientStatus && attempt < maxAttempts &&
+                            (networkMonitor == null || networkMonitor.checkCurrentConnectivity())
+                        ) {
+                            delay(350L)
+                            return@use
+                        }
+                        val friendlyErr = parseWorkerError(response.code, raw)
+                        _onlineDiagnostic.value = friendlyErr
+                        return@withContext Result.failure(IllegalStateException(friendlyErr))
+                    }
+                    val parsed = parseWorkerAgentResponse(raw)
+                    parsed.onSuccess { (label, _) ->
+                        _lastUsedProvider.value = label.removePrefix("Online • ")
+                        _lastStreamProvider.value = label
+                        _onlineDiagnostic.value = "Connected ($label)"
+                    }.onFailure { err ->
+                        _onlineDiagnostic.value = sanitizeOnlineError(err.message ?: "Gateway error")
+                    }
+                    return@withContext parsed
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                if (attempt < maxAttempts &&
+                    (networkMonitor == null || networkMonitor.checkCurrentConnectivity())
+                ) {
+                    delay(350L)
+                    continue
+                }
+                val msg = sanitizeOnlineError("Cloudflare Worker unreachable: ${e.message ?: "network error"}")
+                _onlineDiagnostic.value = msg
+                Log.w(TAG, msg)
+                return@withContext Result.failure(IllegalStateException(msg))
+            } catch (e: Exception) {
+                val msg = sanitizeOnlineError("Cloudflare Worker error: ${e.message ?: "unexpected error"}")
+                _onlineDiagnostic.value = msg
+                Log.w(TAG, msg)
+                return@withContext Result.failure(IllegalStateException(msg))
+            }
+        }
+        return@withContext Result.failure(IllegalStateException("Cloudflare Worker unreachable"))
     }
 
     suspend fun testWorkerHealth(baseUrl: String, authToken: String): Result<String> = withContext(Dispatchers.IO) {
@@ -737,12 +823,13 @@ Instructions:
                 val summary = runCatching {
                     val json = JSONObject(raw)
                     val providers = json.optJSONObject("providers")
-                    val aiReady = json.optBoolean("aiConfigured", providers?.optBoolean("workersAi") ?: false)
+                    val aiReady = json.optBoolean("workersAiConfigured", json.optBoolean("aiConfigured", providers?.optBoolean("workersAi") ?: false))
                     val geminiReady = json.optBoolean("geminiConfigured", providers?.optBoolean("gemini") ?: false)
                     val openAiReady = json.optBoolean("openaiConfigured", providers?.optBoolean("openai") ?: false)
                     val authReady = json.optBoolean("authConfigured", false)
+                    val version = json.optString("version", "").ifBlank { "3.x" }
                     val statusText = json.optString("status", "online").ifBlank { "online" }
-                    "Status=$statusText, Auth=$authReady, AI=$aiReady, Gemini=$geminiReady, OpenAI=$openAiReady"
+                    "v$version, Status=$statusText, Auth=$authReady, AI=$aiReady, Gemini=$geminiReady, OpenAI=$openAiReady"
                 }.getOrElse {
                     raw.trim().take(60).ifBlank { "Online" }
                 }
@@ -768,24 +855,18 @@ Instructions:
         val effectiveModel = resolveEffectiveModel(settings.aiSpeedProfile, settings.geminiModel)
         val timeoutMs = resolveTimeoutMs(settings.aiSpeedProfile)
         val firebaseReady = runCatching { FirebaseApp.getInstance() }.isSuccess
+        val preferFirebase = settings.aiProviderMode == AiProviderMode.AUTO ||
+            settings.aiProviderMode == AiProviderMode.GEMINI
 
-        // Prioritize Firebase AI Logic (Google AI Studio Gemini Brain) in AUTO and FIREBASE_AI; fall back to Cloudflare Worker in AUTO
-        if (settings.aiProviderMode != AiProviderMode.CLOUDFLARE_WORKER &&
-            firebaseReady &&
-            !firebaseAiRejectedForSession
-        ) {
+        // Prioritize Firebase AI Logic in AUTO and GEMINI; fall back to Cloudflare Worker (or route directly in OPENAI/CLOUDFLARE)
+        if (preferFirebase && firebaseReady && !firebaseAiRejectedForSession) {
             try {
                 streamFromGemini(effectiveModel, timeoutMs, prompt, history, languageLabel).collect { emit(it) }
                 return@flow
             } catch (e: Exception) {
                 if (e is CancellationException && e !is TimeoutCancellationException) throw e
-                if (settings.aiProviderMode == AiProviderMode.FIREBASE_AI) {
-                    throw e
-                }
                 Log.w(TAG, "Primary Gemini stream failed, failing over to Cloudflare Worker", e)
             }
-        } else if (settings.aiProviderMode == AiProviderMode.FIREBASE_AI) {
-            throw IllegalStateException("Firebase AI not initialized")
         }
 
         val workerRes = callCloudflareWorkerAgent(
@@ -796,11 +877,13 @@ Instructions:
             history = history,
             toolCatalogJson = "[]",
             screenContext = "",
-            languageLabel = languageLabel
+            languageLabel = languageLabel,
+            providerKey = settings.aiProviderMode.workerProviderKey
         )
         workerRes.fold(
             onSuccess = { (providerLabel, decision) ->
                 _lastStreamProvider.value = providerLabel
+                _lastUsedProvider.value = providerLabel.removePrefix("Online • ")
                 val prefix = if (decision.thoughtSummary.isNotBlank()) "<thought>${decision.thoughtSummary}</thought>" else ""
                 emit(prefix + decision.directReply)
             },
@@ -841,6 +924,7 @@ Instructions:
             }
             val label = "Online • $configuredModel"
             _lastStreamProvider.value = label
+            _lastUsedProvider.value = "Gemini ($configuredModel)"
             _onlineDiagnostic.value = "Connected ($label)"
         } catch (e: Exception) {
             if (e is CancellationException && e !is TimeoutCancellationException) throw e
@@ -868,8 +952,9 @@ Instructions:
             val detail = obj.optString("provider_message").ifBlank { obj.optString("detail") }.trim()
             val pCode = obj.optString("provider_code").trim()
             when {
-                code == 401 -> "Worker auth failed (HTTP 401): ${err.ifBlank { "check Bearer token" }}"
+                code == 401 || code == 403 -> "Worker auth failed (HTTP $code): ${err.ifBlank { "check Bearer token" }}"
                 code == 503 -> "Worker configuration error (HTTP 503): ${err.ifBlank { "missing server secret or binding" }}"
+                code == 504 -> "Gateway upstream timeout (HTTP 504): ${err.ifBlank { "try again" }}"
                 pCode == "credit_balance_exhausted" || code == 429 ->
                     "Cloudflare gateway quota exhausted (HTTP $code)"
                 err.isNotBlank() && detail.isNotBlank() -> "$err: ${detail.take(90)}"
@@ -878,8 +963,10 @@ Instructions:
             }
         }.getOrNull()
         val fallback = when (code) {
-            401 -> "Worker auth failed (HTTP 401): invalid or missing Bearer token"
+            401, 403 -> "Worker auth failed (HTTP $code): invalid or missing Bearer token"
+            429 -> "Cloudflare gateway quota exhausted (HTTP 429)"
             503 -> "Worker configuration error (HTTP 503)"
+            504 -> "Gateway upstream timeout (HTTP 504)"
             else -> "Gateway HTTP $code"
         }
         return sanitizeOnlineError(jsonMsg ?: fallback)
@@ -999,7 +1086,7 @@ $userMessage
     }
 
     companion object {
-        const val GEMINI_TTS_MODEL = "gemini-3.1-flash-tts-preview"
+        const val GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
 
         fun selectGeminiTtsVoiceName(gender: VoiceGender): String = when (gender) {
             VoiceGender.FEMALE -> "Sulafat"

@@ -228,6 +228,7 @@ fun UltraAuthenticatedShell(
     val isStreaming by viewModel.isStreaming.collectAsStateWithLifecycle()
     val liveAgentStatus by viewModel.liveAgentStatus.collectAsStateWithLifecycle()
     val onlineDiagnostic by viewModel.onlineDiagnostic.collectAsStateWithLifecycle()
+    val lastUsedProvider by viewModel.lastUsedProvider.collectAsStateWithLifecycle()
     val workerHealthStatus by viewModel.workerHealthStatus.collectAsStateWithLifecycle()
     val notifications by viewModel.notifications.collectAsStateWithLifecycle()
     val screenSnapshot by viewModel.screenSnapshot.collectAsStateWithLifecycle()
@@ -503,6 +504,21 @@ fun UltraAuthenticatedShell(
         }
     }
 
+    val exportMemoriesAction: () -> Unit = {
+        viewModel.exportMemoriesJson { json ->
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("ULTRA AI Memories", json))
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/json"
+                putExtra(Intent.EXTRA_SUBJECT, "ULTRA AI Memories Backup")
+                putExtra(Intent.EXTRA_TEXT, json)
+            }
+            runCatching {
+                context.startActivity(Intent.createChooser(shareIntent, "Export ULTRA AI Memories"))
+            }
+        }
+    }
+
     pendingConfirmation?.let { pending ->
         SensitiveConfirmationDialog(
             confirmation = pending,
@@ -609,6 +625,7 @@ fun UltraAuthenticatedShell(
                                     streamingReply = streamingReply,
                                     liveAgentStatus = liveAgentStatus,
                                     onlineDiagnostic = onlineDiagnostic,
+                                    lastUsedProvider = lastUsedProvider,
                                     latestReport = latestReport,
                                     conversations = conversations,
                                     sessions = sessions,
@@ -695,6 +712,7 @@ fun UltraAuthenticatedShell(
                                     onSaveMemory = viewModel::saveLongTermMemory,
                                     onTogglePinMemory = viewModel::togglePinMemory,
                                     onDeleteMemory = viewModel::deleteMemory,
+                                    onExportMemories = exportMemoriesAction,
                                     onClearAllMemories = viewModel::clearAllPersistedAndSessionMemories,
                                     onRunRetentionPurge = viewModel::runRetentionPurge
                                 )
@@ -828,6 +846,7 @@ fun UltraAuthenticatedShell(
                                     onLaunchFloatingDot = enableFloatingDot,
                                     onUpdatePrivacyConfig = viewModel::updatePrivacyConfig,
                                     onDeleteMemory = viewModel::deleteMemory,
+                                    onExportMemories = exportMemoriesAction,
                                     onClearAllMemories = viewModel::clearAllMemories,
                                     onStartNewChat = viewModel::startNewConversation,
                                     onClearConversationHistory = viewModel::clearConversationHistoryOnly,

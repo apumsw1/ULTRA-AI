@@ -15,10 +15,19 @@ import kotlinx.coroutines.flow.map
 
 private val Context.ultraDataStore: DataStore<Preferences> by preferencesDataStore(name = "ultra_preferences")
 
-enum class AiProviderMode(val label: String) {
-    AUTO("Auto (Google AI Studio + Cloudflare Fallback)"),
-    FIREBASE_AI("Firebase AI Logic (Gemini)"),
-    CLOUDFLARE_WORKER("Cloudflare Worker Gateway")
+enum class AiProviderMode(val label: String, val workerProviderKey: String) {
+    AUTO("Auto (Smart Routing)", "auto"),
+    GEMINI("Gemini (Firebase AI + Worker)", "gemini"),
+    OPENAI("OpenAI (via Worker)", "openai"),
+    CLOUDFLARE_WORKER("Cloudflare Workers AI", "cloudflare");
+
+    companion object {
+        fun fromStored(raw: String?): AiProviderMode {
+            val clean = raw?.trim().orEmpty()
+            if (clean.equals("FIREBASE_AI", ignoreCase = true)) return GEMINI
+            return entries.firstOrNull { it.name.equals(clean, ignoreCase = true) } ?: AUTO
+        }
+    }
 }
 
 enum class AiOperatingMode(val label: String) {
@@ -108,7 +117,12 @@ data class UltraSettings(
             val suffixes = listOf(
                 "/api/tools/validate",
                 "/api/transcribe",
+                "/api/automation",
+                "/api/awareness",
                 "/api/research",
+                "/api/execute",
+                "/api/memory",
+                "/api/status",
                 "/api/voice",
                 "/api/tts",
                 "/api/tools",
@@ -216,8 +230,7 @@ class LocalSettingsRepository(context: Context) {
             ?: AiOperatingMode.AUTO
 
     fun aiProviderMode(): AiProviderMode =
-        enumValues<AiProviderMode>().firstOrNull { it.name == prefs.getString("ai_provider_mode", AiProviderMode.AUTO.name) }
-            ?: AiProviderMode.AUTO
+        AiProviderMode.fromStored(prefs.getString("ai_provider_mode", AiProviderMode.AUTO.name))
 
     fun workerEndpoint(): String = UltraSettings.normalizeWorkerEndpoint(prefs.getString("worker_endpoint", null))
 
@@ -316,8 +329,7 @@ class LocalSettingsRepository(context: Context) {
     }
 
     private fun parseSettings(data: Preferences): UltraSettings {
-        val provider = enumValues<AiProviderMode>().firstOrNull { it.name == data[KEY_AI_PROVIDER] }
-            ?: AiProviderMode.AUTO
+        val provider = AiProviderMode.fromStored(data[KEY_AI_PROVIDER])
         val speedProfile = enumValues<AiSpeedProfile>().firstOrNull { it.name == data[KEY_AI_SPEED_PROFILE] }
             ?: AiSpeedProfile.BALANCED
         val opMode = enumValues<AiOperatingMode>().firstOrNull { it.name == data[KEY_OPERATING_MODE] }

@@ -146,13 +146,17 @@ class VoiceAudioController(context: Context) {
 
     suspend fun playPcm24kAudio(
         pcmBytes: ByteArray,
+        sampleRateHint: Int = GEMINI_TTS_SAMPLE_RATE,
         volume: Float = 0.95f,
         speed: Float = 1.0f,
         shouldContinue: () -> Boolean
     ): Boolean = withContext(Dispatchers.IO) {
         if (pcmBytes.size < 4 || !shouldContinue()) return@withContext false
+        val (cleanPcm, sampleRate) = VoiceAudioMath.unwrapWavIfPresent(pcmBytes, sampleRateHint)
+        if (cleanPcm.size < 4 || !shouldContinue()) return@withContext false
+
         val minBuf = AudioTrack.getMinBufferSize(
-            GEMINI_TTS_SAMPLE_RATE,
+            sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4096)
@@ -162,7 +166,7 @@ class VoiceAudioController(context: Context) {
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
         val format = AudioFormat.Builder()
-            .setSampleRate(GEMINI_TTS_SAMPLE_RATE)
+            .setSampleRate(sampleRate)
             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .build()
@@ -199,9 +203,9 @@ class VoiceAudioController(context: Context) {
             // Stream in ~40ms chunks (1920 bytes at 24kHz mono PCM16) for immediate barge-in cancellation
             val chunkSize = 3840
             var offset = 0
-            while (offset < pcmBytes.size && currentCoroutineContext().isActive && shouldContinue()) {
-                val len = minOf(chunkSize, pcmBytes.size - offset)
-                val written = track.write(pcmBytes, offset, len, AudioTrack.WRITE_BLOCKING)
+            while (offset < cleanPcm.size && currentCoroutineContext().isActive && shouldContinue()) {
+                val len = minOf(chunkSize, cleanPcm.size - offset)
+                val written = track.write(cleanPcm, offset, len, AudioTrack.WRITE_BLOCKING)
                 if (written <= 0) break
                 offset += written
             }

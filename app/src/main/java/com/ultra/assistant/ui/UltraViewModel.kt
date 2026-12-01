@@ -132,6 +132,7 @@ class UltraViewModel(
     val isStreaming: StateFlow<Boolean> = agentManager.isStreamingFlow
     val liveAgentStatus: StateFlow<String> = agentManager.liveStatusFlow
     val onlineDiagnostic: StateFlow<String> = agentManager.modelRouter.onlineDiagnosticFlow
+    val lastUsedProvider: StateFlow<String> = agentManager.modelRouter.lastUsedProviderFlow
     val notifications: StateFlow<List<CapturedNotification>> = NotificationRepository.notificationsFlow
     val screenSnapshot: StateFlow<AccessibleScreenSnapshot?> = UltraAccessibilityService.latestSnapshotFlow
 
@@ -173,6 +174,16 @@ class UltraViewModel(
             networkMonitor.isOnline.collect { nowOnline ->
                 if (!wasOnline && nowOnline) {
                     agentManager.modelRouter.clearTransientDiagnostic()
+                    val current = settings.value
+                    if (current.operatingMode != AiOperatingMode.OFFLINE) {
+                        val health = agentManager.modelRouter.testWorkerHealth(
+                            current.workerEndpoint,
+                            current.workerAuthToken
+                        )
+                        _workerHealthStatus.value = health.getOrElse {
+                            "Reconnected • Worker check: ${it.message ?: "unavailable"}"
+                        }
+                    }
                 }
                 wasOnline = nowOnline
                 agentManager.awarenessEngine.refresh()
@@ -633,6 +644,14 @@ class UltraViewModel(
             memoryManager.clearAllMemories()
             agentManager.contextManager.clearTemporaryContext()
             _statusBanner.value = "All session & long-term memories wiped."
+        }
+    }
+
+    fun exportMemoriesJson(onReady: (String) -> Unit) {
+        viewModelScope.launch {
+            val json = withContext(Dispatchers.IO) { memoryManager.exportMemoriesJson() }
+            _statusBanner.value = "Memories exported as JSON (${memories.value.size} item(s))."
+            onReady(json)
         }
     }
 

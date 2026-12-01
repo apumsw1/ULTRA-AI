@@ -86,16 +86,51 @@ jobs:
               "https://maven-central.storage-download.googleapis.com/maven2/$BASE_PATH/$POM" -o "$DEST/$POM" || true
           fi
 
-      - name: Run Unit Tests
+      - name: Run Android Lint (Debug)
+        run: gradle --no-daemon lintDebug --stacktrace --console=plain
+
+      - name: Run Unit & Robolectric Tests
         run: gradle --no-daemon testDebugUnitTest --stacktrace --console=plain
 
       - name: Build Debug APK
         run: gradle --no-daemon assembleDebug --stacktrace --console=plain
 
-      - name: Upload APK
+      - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: ULTRA-AI-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 7
+
+      - name: Check Release Signing Secrets
+        id: release_signing
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets not configured; skipping release APK."
+          fi
+
+      - name: Build Signed Release APK
+        if: steps.release_signing.outputs.ready == 'true'
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle --no-daemon assembleRelease --stacktrace --console=plain
+
+      - name: Upload Release APK
+        if: steps.release_signing.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ULTRA-AI-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 14

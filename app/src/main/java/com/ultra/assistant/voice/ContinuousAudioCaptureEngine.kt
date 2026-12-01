@@ -120,6 +120,54 @@ object VoiceAudioMath {
             System.arraycopy(pcmBytes, 0, this, 44, pcmBytes.size)
         }
     }
+
+    /**
+     * Unwraps RIFF/WAVE container bytes into raw 16-bit PCM payload and extracts WAV sampleRate
+     * when present, guaranteeing even sample byte alignment for AudioTrack playback.
+     */
+    fun unwrapWavIfPresent(rawBytes: ByteArray, defaultSampleRate: Int = 24_000): Pair<ByteArray, Int> {
+        var sampleRate = defaultSampleRate.coerceIn(8_000, 48_000)
+        var pcm = rawBytes
+        if (rawBytes.size > 44 &&
+            rawBytes[0] == 'R'.code.toByte() &&
+            rawBytes[1] == 'I'.code.toByte() &&
+            rawBytes[2] == 'F'.code.toByte() &&
+            rawBytes[3] == 'F'.code.toByte() &&
+            rawBytes[8] == 'W'.code.toByte() &&
+            rawBytes[9] == 'A'.code.toByte() &&
+            rawBytes[10] == 'V'.code.toByte() &&
+            rawBytes[11] == 'E'.code.toByte()
+        ) {
+            val leHeader = ByteBuffer.wrap(rawBytes, 0, 44).order(ByteOrder.LITTLE_ENDIAN)
+            val wavRate = leHeader.getInt(24)
+            if (wavRate in 8_000..48_000) {
+                sampleRate = wavRate
+            }
+            var offset = 12
+            while (offset + 8 <= rawBytes.size) {
+                val id0 = rawBytes[offset].toInt().toChar()
+                val id1 = rawBytes[offset + 1].toInt().toChar()
+                val id2 = rawBytes[offset + 2].toInt().toChar()
+                val id3 = rawBytes[offset + 3].toInt().toChar()
+                val chunkSize = ByteBuffer.wrap(rawBytes, offset + 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                if (id0 == 'd' && id1 == 'a' && id2 == 't' && id3 == 'a' && chunkSize >= 0) {
+                    val start = offset + 8
+                    val end = minOf(rawBytes.size, start + chunkSize)
+                    if (end > start) {
+                        pcm = rawBytes.copyOfRange(start, end)
+                    }
+                    break
+                }
+                val step = 8 + maxOf(0, chunkSize) + (chunkSize and 1)
+                if (step <= 8) break
+                offset += step
+            }
+        }
+        if (pcm.size % 2 != 0 && pcm.size > 1) {
+            pcm = pcm.copyOf(pcm.size - 1)
+        }
+        return pcm to sampleRate
+    }
 }
 
 class ContinuousAudioCaptureEngine(

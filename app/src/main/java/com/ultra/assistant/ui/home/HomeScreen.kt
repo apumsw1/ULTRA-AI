@@ -114,6 +114,7 @@ fun HomeScreen(
     streamingReply: String,
     liveAgentStatus: String,
     onlineDiagnostic: String,
+    lastUsedProvider: String = "Auto",
     latestReport: AgentExecutionReport?,
     conversations: List<ConversationMessageEntity>,
     sessions: List<ConversationSessionEntity>,
@@ -387,7 +388,7 @@ fun HomeScreen(
                                         liveAgentStatus.isNotBlank() -> liveAgentStatus
                                         isBusy || isStreaming -> "Thinking..."
                                         isReconnecting -> "Reconnecting..."
-                                        effectiveOnline -> "Online • ${settings.aiSpeedProfile.name.replace('_', ' ')}"
+                                        effectiveOnline -> "Ready • $lastUsedProvider"
                                         else -> "Offline Local Mode"
                                     },
                                     style = MaterialTheme.typography.labelMedium,
@@ -449,14 +450,24 @@ fun HomeScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     JarvisChip(
+                        label = when {
+                            isReconnecting -> "Net: Reconnecting"
+                            isOnline -> "Net: Connected"
+                            else -> "Net: Disconnected"
+                        },
+                        accent = when {
+                            isReconnecting -> ArcCyan
+                            isOnline -> EmeraldVerified
+                            else -> AmberWarning
+                        },
+                        onClick = onCycleOperatingMode,
+                        testTag = "home_connection_chip"
+                    )
+                    JarvisChip(
                         label = when (settings.operatingMode) {
-                            AiOperatingMode.AUTO -> when {
-                                isReconnecting -> "Mode: Reconnecting..."
-                                isOnline -> "Mode: Auto (Online)"
-                                else -> "Mode: Auto (Offline)"
-                            }
-                            AiOperatingMode.ONLINE -> if (isOnline) "Mode: Online Force" else "Mode: Online (No Net)"
-                            AiOperatingMode.OFFLINE -> "Mode: Offline Local"
+                            AiOperatingMode.OFFLINE -> "AI: Offline"
+                            AiOperatingMode.ONLINE -> if (isOnline) "AI: $lastUsedProvider" else "AI: Online (No Net)"
+                            AiOperatingMode.AUTO -> if (isOnline) "AI: ${settings.aiProviderMode.name.take(6)} • $lastUsedProvider".take(28) else "AI: Offline"
                         },
                         accent = when {
                             isReconnecting -> ArcCyan

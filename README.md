@@ -1,11 +1,14 @@
 # ULTRA AI — JARVIS-Style Android AI Agent
 
-ULTRA AI transforms `ULTRA-AI-Assistant` into an integrated, tool-using Android AI agent built in Kotlin and Jetpack Compose with a Cloudflare Workers gateway, Firebase AI Logic (`Firebase.ai`), Firebase Firestore cloud sync (gated by Google Sign-In via Jetpack Credential Manager), and AES-256-GCM encrypted local Room memory.
+ULTRA AI is an integrated, tool-using Android AI agent built with Kotlin and Jetpack Compose, powered by multi-provider routing across Firebase AI Logic (`Firebase.ai`), OpenAI / Gemini / Cloudflare Workers AI via the `ultra-ai-voice` Cloudflare Worker gateway, and AES-256-GCM encrypted local Room memory.
+
+- **GitHub Repository**: `https://github.com/apumsw1/ULTRA-AI` (`main`)
+- **Production Cloudflare Worker**: `https://ultra-ai-voice.ultraloader.workers.dev/`
 
 ## Architecture Overview
 
 - **AI Brain (`com.ultra.assistant.brain`, `awareness`, `research`, `security`)**:
-  - `AIEngine` & `ModelRouter`: Multi-provider routing across Firebase AI Logic (`gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-4-argon`) and the Cloudflare Worker gateway (`POST /api/voice`).
+  - `AIEngine` & `ModelRouter`: Multi-provider routing across **`AUTO`**, **`GEMINI`** (`gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-4-argon`, TTS `gemini-3.8-flash-tts`), **`OPENAI`** (`gpt-4o-mini`, Whisper, `tts-1` via Worker), and **`CLOUDFLARE_WORKER`** (Workers AI `@cf/meta/llama-3.1-8b-instruct`).
   - `IntentEngine`, `ReasoningEngine`, `AgentOrchestrator` (10 specialized roles), `ThinkingEngine`, `PersonalityEngine` (6 modes + full mix-language mirroring), `FeedbackLearningManager`, `AwarenessEngine`, `ResearchEngine`, `SecurityManager`, `ContextManager`, `TaskPlanner`, `ResultVerifier`, and `AgentManager`.
 - **Android Control Engine (`com.ultra.assistant.control`)**:
   - `UltraAccessibilityService` & `ScreenController`: Reads accessible UI trees, clicks controls by text/viewId, enters text into non-password fields, scrolls, and performs global back navigation.
@@ -17,27 +20,24 @@ ULTRA AI transforms `ULTRA-AI-Assistant` into an integrated, tool-using Android 
 - **Typed Tool Execution (`com.ultra.assistant.tools`)**:
   - 24 synchronized tools (`open_app`, `search_youtube`, `control_media_volume`, `toggle_flashlight`, `open_device_settings`, `make_phone_call`, `navigate_system`, `get_accessible_screen`, `read_screen_aloud`, `click_ui_element`, `type_text`, `scroll_screen`, `press_back`, `get_notifications`, `prepare_sms`, `manage_email`, `open_browser`, `search_web`, `get_device_information`, `create_reminder`, `manage_approved_automation`, `configure_assistant_voice`, `manage_memory`, `deep_research`) with argument validation, risk levels (`LOW`/`MEDIUM`/`HIGH`), confirmation dialogs, and session audit logs.
 - **Voice, Localization & Overlay (`com.ultra.assistant`)**:
-  - `VoiceAssistantService` (foreground microphone service), `ContinuousAudioCaptureEngine`, `VoiceAudioController`, `WakeWordEngine`, `LanguageManager` + `AppStrings` (English UI by default with independent Voice/Chat full mix-language detection for English, বাংলা, हिन्दी, Banglish, Hinglish), spoken voice/personality switching, `FloatingDot`, and WorkManager `TaskReminderWorker`.
+  - `VoiceAssistantService` (foreground microphone service), `ContinuousAudioCaptureEngine` (including RIFF/WAVE header unwrapping via `VoiceAudioMath.unwrapWavIfPresent`), `VoiceAudioController` (PCM16 `AudioTrack` + fallback Android TTS), `WakeWordEngine`, `LanguageManager` + `AppStrings` (English UI by default with independent Voice/Chat full mix-language detection for English, বাংলা, हिन्दी, Banglish, Hinglish), spoken voice/personality switching, `FloatingDot`, and WorkManager `TaskReminderWorker`.
 - **Dual-Tier Encrypted Memory & Privacy (`com.ultra.assistant.memory`)**:
-  - Ephemeral session store + Room v4 FTS4 & 64-dim cosine semantic search database (`MemorySemanticIndex`) with `MemoryCrypto` (Android Keystore AES-256-GCM), `PrivacyGuard` (blocks OTPs/passwords/tokens/private SMS & notifications), TTL expiration, and user deletion.
+  - Ephemeral RAM session store + Room v4 FTS4 & 64-dim cosine semantic search database (`MemorySemanticIndex`) with `MemoryCrypto` (Android Keystore AES-256-GCM), `PrivacyGuard` (blocks OTPs/passwords/tokens/private SMS & notifications), TTL expiration, and sanitized JSON backup export (`MemoryManager.exportMemoriesJson()`).
 
-## Permissions & Revocation Guide
-
-- **Microphone & Notifications**: Requested at runtime for voice recognition and WorkManager reminders. Revoke anytime in Android App Settings.
-- **Accessibility Service**: Opt-in in `Settings > Accessibility > ULTRA AI`. Required for screen inspection, clicking, typing, scrolling, and Back actions. Password fields are never written to or harvested.
-- **Notification Access**: Opt-in in `Settings > Notification access`. Sensitive OTP/pin strings are automatically redacted.
-- **Display Over Other Apps**: Opt-in for the optional `FloatingDot` quick-launch orb.
-- **Device Administrator**: Opt-in for voice/agent `lock_screen`. Requires deactivation in `Settings > Security > Device admin apps` before uninstalling.
-
-## Cloudflare Workers (`ultra-ai-voice`) Setup
+## Cloudflare Workers (`ultra-ai-voice`) Setup & API (`v3.1.0`)
 
 - **Official Worker Base URL**: `https://ultra-ai-voice.ultraloader.workers.dev/`
-- **Endpoints**: `GET /health`, `GET /api/tools`, `POST /api/tools/validate`, `POST /api/voice`, `POST /api/research`, `POST /api/transcribe`, `POST /api/tts`
-- **Required/Optional Worker Secrets** (`npx wrangler secret put`):
-  - `ULTRA_AUTH_TOKEN` — Required Bearer token for protected endpoints (fail-closed in production unless `DEV_ALLOW_UNAUTHENTICATED = "true"` is set explicitly for local dev). Configure the matching token in the Android app's **Settings > Worker Bearer Token** or via `.env` / Secrets (`ULTRA_AUTH_TOKEN`).
-  - `GEMINI_API_KEY` — Gemini REST + TTS + Transcription fallback.
-  - `OPENAI_API_KEY` — OpenAI GPT + Whisper/TTS fallback.
-- **Workers AI Binding**: `[ai] binding = "AI"` is enabled in `wrangler.toml`.
+- **GitHub Source Connection**: Connect Cloudflare Workers Builds strictly to **`apumsw1/ULTRA-AI`** (`main` branch), never the legacy `ULTRA-AI-Assistant` repo.
+- **Public Health Endpoints**:
+  - `GET /` & `GET /health` — Safe service status, version (`3.1.0`), active Gemini TTS model (`gemini-3.8-flash-tts`), tool count (`24`), and boolean readiness flags (`authConfigured`, `workersAiConfigured`, `geminiConfigured`, `openaiConfigured`, `d1Configured`, `kvConfigured`) with zero secret exposure.
+- **Authenticated Endpoints** (`Authorization: Bearer <ULTRA_AUTH_TOKEN>`):
+  - `GET /api/status` — Detailed Gateway & model diagnostics.
+  - `GET /api/tools`, `POST /api/tools/validate`, `POST /api/execute` — Tool catalog, argument validation, `HIGH`-risk confirmation gating, and D1 audit recording.
+  - `POST /api/voice` — Strict provider routing (`auto`, `gemini`, `openai`, `cloudflare`) + trailing turn deduplication + structured error taxonomy (`auth`, `quota`, `model`, `timeout`, `server`).
+  - `POST /api/tts` — Gemini `gemini-3.8-flash-tts` + OpenAI `tts-1` PCM speech synthesis (`24000 Hz`, RIFF/WAVE unwrapped).
+  - `POST /api/transcribe` — Multilingual audio transcription (`gemini-3.5-flash-lite` / OpenAI Whisper / Cloudflare Whisper).
+  - `POST /api/research` — Multi-source citations (Wikipedia, DuckDuckGo, GitHub).
+  - `POST /api/awareness`, `GET/POST/DELETE /api/memory`, `GET/POST/DELETE /api/automation`, `GET/POST /api/tasks`, `GET /api/audit`.
 
 ```bash
 # 1. Configure encrypted Worker secrets (do not commit values to git)
@@ -50,19 +50,28 @@ npx wrangler secret put OPENAI_API_KEY
 # npx wrangler d1 migrations apply ultra_ai_db --remote
 # npx wrangler kv namespace create ULTRA_KV
 
-# 3. Deploy Worker
+# 3. Verify & deploy Worker
+npm run check && npm test
 npx wrangler deploy
 ```
 
-## Known Platform Constraints
+## CI/CD Workflows (`.github/workflows/`)
 
-- **Wake word**: Transcript-based phrase matcher inside `SpeechRecognizer` sessions (not an always-on DSP acoustic hotword model). Continuous listening depends on Android version and OEM battery optimization policies.
-- **SMS**: `prepare_sms` opens a pre-filled SMS composer draft by default; direct sending requires the user to set ULTRA AI as the default SMS app and confirm the `HIGH`-risk action.
-- **Device Owner vs Device Admin**: ULTRA AI uses standard user-approved `DeviceAdminReceiver` (`force-lock`), not enterprise Device Owner provisioning.
+- **`deploy-worker.yml`**: Runs `npm run check` (`node --check src/index.js`) and `npm test` (`node --test tests/worker.test.mjs`), deploys `ultra-ai-voice` via `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` secrets on pushes to `main`, and probes `/health`.
+- **`build-apk.yml`**: Runs `lintDebug`, `testDebugUnitTest`, and `assembleDebug`, uploading `ULTRA-AI-debug-apk`; conditionally builds & uploads `ULTRA-AI-release-apk` when `RELEASE_KEYSTORE_BASE64`, `STORE_PASSWORD`, and `KEY_PASSWORD` secrets are configured.
 
-## Building & Testing
+## Permissions & Revocation Guide
+
+- **Microphone & Notifications**: Requested at runtime for voice recognition and WorkManager reminders. Revoke anytime in Android App Settings.
+- **Accessibility Service**: Opt-in in `Settings > Accessibility > ULTRA AI`. Password fields are never written to or harvested.
+- **Notification Access**: Opt-in in `Settings > Notification access`. Sensitive OTP/pin strings are automatically redacted.
+- **Display Over Other Apps**: Opt-in for the optional `FloatingDot` quick-launch orb.
+- **Device Administrator**: Opt-in for voice/agent `lock_screen`. Deactivate in `Settings > Security > Device admin apps` before uninstalling.
+
+## Building & Testing Locally
 
 ```bash
+npm run check && npm test
 gradle :app:testDebugUnitTest
 gradle :app:assembleDebug
 ```

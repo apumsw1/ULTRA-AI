@@ -256,7 +256,7 @@ class UltraCoreUnitTest {
 
     @Test
     fun `neural tts selects warm voices and fallback pitch stays natural without formant warping`() {
-        assertEquals("gemini-3.1-flash-tts-preview", com.ultra.assistant.brain.ModelRouter.GEMINI_TTS_MODEL)
+        assertEquals("gemini-3.8-flash-tts", com.ultra.assistant.brain.ModelRouter.GEMINI_TTS_MODEL)
         assertEquals("Sulafat", com.ultra.assistant.brain.ModelRouter.selectGeminiTtsVoiceName(com.ultra.assistant.data.VoiceGender.FEMALE))
         assertEquals("Puck", com.ultra.assistant.brain.ModelRouter.selectGeminiTtsVoiceName(com.ultra.assistant.data.VoiceGender.MALE))
 
@@ -369,5 +369,32 @@ class UltraCoreUnitTest {
 
         val hi = com.ultra.assistant.ui.AppStrings.forLanguage("हिन्दी")
         assertEquals("सेटिंग्स", hi.tabSettings)
+    }
+
+    @Test
+    fun `voice audio math unwraps WAV container headers and aligns odd PCM length`() {
+        val pcmPayload = ByteArray(100) { idx -> (idx % 120).toByte() }
+        val wav = VoiceAudioMath.pcm16ToWavBytes(pcmPayload, sampleRate = 22_050)
+        val (unwrapped, rate) = VoiceAudioMath.unwrapWavIfPresent(wav, defaultSampleRate = 24_000)
+        assertEquals(22_050, rate)
+        assertEquals(100, unwrapped.size)
+        assertEquals(pcmPayload[5], unwrapped[5])
+
+        val rawOdd = ByteArray(9) { 1 }
+        val (alignedRaw, defaultRate) = VoiceAudioMath.unwrapWavIfPresent(rawOdd, defaultSampleRate = 24_000)
+        assertEquals(24_000, defaultRate)
+        assertEquals(8, alignedRaw.size)
+    }
+
+    @Test
+    fun `ai provider mode migrates legacy FIREBASE_AI and maps worker provider keys`() {
+        assertEquals(
+            com.ultra.assistant.data.AiProviderMode.GEMINI,
+            com.ultra.assistant.data.AiProviderMode.fromStored("FIREBASE_AI")
+        )
+        assertEquals("auto", com.ultra.assistant.data.AiProviderMode.AUTO.workerProviderKey)
+        assertEquals("gemini", com.ultra.assistant.data.AiProviderMode.GEMINI.workerProviderKey)
+        assertEquals("openai", com.ultra.assistant.data.AiProviderMode.OPENAI.workerProviderKey)
+        assertEquals("cloudflare", com.ultra.assistant.data.AiProviderMode.CLOUDFLARE_WORKER.workerProviderKey)
     }
 }

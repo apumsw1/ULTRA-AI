@@ -443,6 +443,45 @@ class UltraRobolectricTest {
         agent.feedbackLearningManager.recordUserRating(true, "deep_research", "Great clarity")
         assertTrue(agent.feedbackLearningManager.stats.value.totalSignals >= 1)
     }
+
+    @Test
+    fun `memory export produces valid redacted json and provider modes round trip cleanly`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val settingsRepo = UltraRuntime.settingsRepository(context)
+        val memoryMgr = UltraRuntime.memoryManager(context)
+        memoryMgr.clearAllMemories()
+
+        settingsRepo.updateSettings {
+            it.copy(
+                longTermMemoryEnabled = true,
+                encryptLongTermMemory = true,
+                aiProviderMode = com.ultra.assistant.data.AiProviderMode.OPENAI
+            )
+        }
+        assertEquals(com.ultra.assistant.data.AiProviderMode.OPENAI, settingsRepo.aiProviderMode())
+
+        memoryMgr.saveMemory("PREFERENCE", "VoiceStyle", "Prefers concise Bengali explanations", source = "user", pinned = true)
+        val jsonStr = memoryMgr.exportMemoriesJson()
+        val parsed = org.json.JSONObject(jsonStr)
+        assertEquals("ULTRA AI", parsed.getString("app"))
+        assertEquals(1, parsed.getInt("count"))
+        val item = parsed.getJSONArray("memories").getJSONObject(0)
+        assertEquals("VoiceStyle", item.getString("title"))
+        assertTrue(item.getBoolean("pinned"))
+        assertTrue(item.getString("content").contains("concise Bengali explanations"))
+    }
+
+    @Test
+    fun `worker agent response parser surfaces structured ok false and blank errors cleanly`() {
+        val errRes = com.ultra.assistant.brain.ModelRouter.parseWorkerAgentResponse(
+            """{"ok":false,"error":"Upstream quota exceeded","errorType":"quota"}"""
+        )
+        assertTrue(errRes.isFailure)
+        assertTrue(errRes.exceptionOrNull()?.message?.contains("Upstream quota exceeded") == true)
+
+        val emptyRes = com.ultra.assistant.brain.ModelRouter.parseWorkerAgentResponse("   ")
+        assertTrue(emptyRes.isFailure)
+    }
 }
 
 private suspend fun <T> kotlinx.coroutines.flow.Flow<T>.firstOrNullCompat(): T? {

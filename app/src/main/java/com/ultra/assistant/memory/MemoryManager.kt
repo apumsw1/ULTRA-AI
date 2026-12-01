@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.UUID
 
 /**
@@ -310,6 +312,39 @@ class MemoryManager(
 
     suspend fun purgeExpiredMemories(): Int {
         return runCatching { memoryDao.purgeExpired(System.currentTimeMillis()) }.getOrDefault(0)
+    }
+
+    suspend fun exportMemoriesJson(): String {
+        val now = System.currentTimeMillis()
+        val persisted = runCatching {
+            memoryDao.getActiveMemories(now, 500).map { decryptRecordIfNeeded(it) }
+        }.getOrDefault(emptyList())
+        val combined = (persisted + _ephemeralMemories.value)
+            .distinctBy { it.id }
+            .sortedWith(compareByDescending<MemoryRecordEntity> { it.pinned }.thenByDescending { it.updatedAtMillis })
+
+        val arr = JSONArray()
+        for (item in combined) {
+            val safeTitle = PrivacyGuard.redact(item.title)
+            val safeContent = PrivacyGuard.redact(item.content)
+            arr.put(
+                JSONObject().apply {
+                    put("id", item.id)
+                    put("category", item.category)
+                    put("title", safeTitle)
+                    put("content", safeContent)
+                    put("pinned", item.pinned)
+                    put("encrypted", item.encrypted)
+                    put("updatedAtMillis", item.updatedAtMillis)
+                }
+            )
+        }
+        return JSONObject().apply {
+            put("app", "ULTRA AI")
+            put("exportedAtMillis", now)
+            put("count", arr.length())
+            put("memories", arr)
+        }.toString(2)
     }
 
     suspend fun recordConversationTurn(

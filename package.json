@@ -1,0 +1,15 @@
+{
+  "name": "ultra-ai-voice-worker",
+  "version": "3.1.0",
+  "private": true,
+  "description": "ULTRA AI Voice & JARVIS Agent Cloudflare Worker Gateway",
+  "type": "module",
+  "scripts": {
+    "check": "node --check src/index.js",
+    "test": "node --test tests/worker.test.mjs",
+    "deploy": "npx wrangler deploy"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

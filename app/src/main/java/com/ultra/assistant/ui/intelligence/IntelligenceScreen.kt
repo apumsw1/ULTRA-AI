@@ -84,6 +84,7 @@ fun IntelligenceScreen(
     onSaveMemory: (String, String, String, Boolean) -> Unit,
     onTogglePinMemory: (String) -> Unit,
     onDeleteMemory: (String) -> Unit,
+    onExportMemories: () -> Unit = {},
     onClearAllMemories: () -> Unit,
     onRunRetentionPurge: () -> Unit
 ) {
@@ -133,6 +134,7 @@ fun IntelligenceScreen(
                 onSaveMemory = onSaveMemory,
                 onTogglePin = onTogglePinMemory,
                 onDeleteMemory = onDeleteMemory,
+                onExport = onExportMemories,
                 onClearAll = onClearAllMemories
             )
             3 -> AwarenessAndSecurityTab(
@@ -468,6 +470,7 @@ private fun MemoryCenterTab(
     onSaveMemory: (String, String, String, Boolean) -> Unit,
     onTogglePin: (String) -> Unit,
     onDeleteMemory: (String) -> Unit,
+    onExport: () -> Unit,
     onClearAll: () -> Unit
 ) {
     var category by rememberSaveable { mutableStateOf("PREFERENCE") }
@@ -558,12 +561,25 @@ private fun MemoryCenterTab(
                         Text("Save Memory")
                     }
                 }
-                OutlinedButton(
-                    onClick = onClearAll,
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = CrimsonAlert),
-                    modifier = Modifier.fillMaxWidth().height(48.dp)
-                ) {
-                    Text("Wipe All Memories (${memories.size})")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onExport,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("memory_export_json_button")
+                    ) {
+                        Text("Export JSON")
+                    }
+                    OutlinedButton(
+                        onClick = onClearAll,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = CrimsonAlert),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                    ) {
+                        Text("Wipe (${memories.size})")
+                    }
                 }
             }
         }

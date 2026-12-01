@@ -812,9 +812,10 @@ class VoiceAssistantService : Service(), TextToSpeech.OnInitListener {
                     )
                     if (!isRunning || destroyed || speechGenerationId.get() != generationId) break
 
-                    val playedNeural = synth.getOrNull()?.let { pcmBytes ->
+                    val playedNeural = synth.getOrNull()?.let { payload ->
                         audioController.playPcm24kAudio(
-                            pcmBytes = pcmBytes,
+                            pcmBytes = payload.pcmBytes,
+                            sampleRateHint = payload.sampleRate,
                             volume = settings.voiceVolume,
                             speed = settings.voiceSpeed,
                             shouldContinue = { isRunning && !destroyed && speechGenerationId.get() == generationId }
@@ -847,7 +848,10 @@ class VoiceAssistantService : Service(), TextToSpeech.OnInitListener {
     private fun speakFallbackViaPlatformTts(clean: String, generationId: Long, isFirst: Boolean): Boolean {
         val engine = tts
         if (!ttsReady || engine == null) return false
-        applyVoiceSettings(detectReplyLanguageOverride(clean))
+        val scriptOverride = detectReplyLanguageOverride(clean)
+        if (isFirst || scriptOverride != null) {
+            applyVoiceSettings(scriptOverride)
+        }
         val uttId = audioController.speakNaturally(
             tts = engine,
             rawText = clean,

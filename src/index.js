@@ -5,12 +5,17 @@
  */
 
 const WORKER_BASE_URL = "https://ultra-ai-voice.ultraloader.workers.dev/";
-const WORKER_VERSION = "3.0.0";
+const WORKER_VERSION = "3.1.0";
 const UPSTREAM_TIMEOUT_MS = 25000;
+const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
+const DEFAULT_GEMINI_TRANSCRIBE_MODEL = "gemini-3.5-flash-lite";
+const DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-tts";
 const ALLOWED_GEMINI_MODELS = new Set([
   "gemini-3.8-flash",
   "gemini-3.5-flash-lite",
-  "gemini-4-argon"
+  "gemini-4-argon",
+  "gemini-3.8-flash-tts",
+  "gemini-3.8-flash-lite-tts"
 ]);
 
 function resolveCorsHeaders(request, env) {
@@ -410,42 +415,182 @@ function buildSystemPrompt(language, toolsJson, screenContext, extraContext = {}
   );
 }
 
+class ProviderError extends Error {
+  constructor(provider, message, httpStatus = 502, errorType = "server", retryable = true) {
+    super(message);
+    this.name = "ProviderError";
+    this.provider = provider;
+    this.httpStatus = httpStatus;
+    this.errorType = errorType;
+    this.retryable = retryable;
+  }
+}
+
+function classifyUpstreamFailure(provider, status, message, err = null) {
+  const rawMsg = String(message || err?.message || `${provider} upstream error`).trim();
+  const lower = rawMsg.toLowerCase();
+  if (err?.name === "TimeoutError" || err?.name === "AbortError" || status === 504 || lower.includes("timeout") || lower.includes("timed out")) {
+    return new ProviderError(provider, `${provider} request timed out`, 504, "timeout", true);
+  }
+  if (status === 401 || status === 403 || lower.includes("api key") || lower.includes("unauthorized") || lower.includes("invalid_api_key") || lower.includes("authentication")) {
+    return new ProviderError(provider, rawMsg, status === 403 ? 403 : 401, "auth", false);
+  }
+  if (status === 429 || lower.includes("quota") || lower.includes("rate limit") || lower.includes("insufficient_quota") || lower.includes("billing")) {
+    return new ProviderError(provider, rawMsg, 429, "quota", true);
+  }
+  if (status === 404 || lower.includes("model") && (lower.includes("not found") || lower.includes("deprecated") || lower.includes("does not exist"))) {
+    return new ProviderError(provider, rawMsg, 422, "model", true);
+  }
+  return new ProviderError(provider, rawMsg, status >= 400 ? status : 502, "server", true);
+}
+
+function deduplicateTrailingUserMessage(history, latestMessage) {
+  if (!Array.isArray(history) || history.length === 0) return [];
+  const trimmedMsg = String(latestMessage || "").trim();
+  const copy = [...history];
+  while (copy.length > 0) {
+    const last = copy[copy.length - 1];
+    if (last?.role === "user" && String(last.content || "").trim() === trimmedMsg) {
+      copy.pop();
+    } else {
+      break;
+    }
+  }
+  return copy;
+}
+
+function containsSensitiveMemoryData(rawText) {
+  const text = String(rawText || "");
+  if (!text.trim()) return false;
+  const patterns = [
+    /\b(?:otp|pin|passcode|verification code|cvv|secret key|private key)\b.{0,24}\b\d{4,8}\b/i,
+    /\bsk-[A-Za-z0-9_-]{12,}/,
+    /\bAIza[0-9A-Za-z_-]{20,}/,
+    /\bghp_[0-9A-Za-z]{20,}/,
+    /\bBearer\s+[A-Za-z0-9._-]{16,}/i,
+    /\b(?:password|passwd)\s*[:=]\s*\S{4,}/i
+  ];
+  return patterns.some((re) => re.test(text));
+}
+
+function base64ToUint8Array(base64Str) {
+  const binaryStr = atob(base64Str);
+  const bytes = new Uint8Array(binaryStr.length);
+  for (let i = 0; i < binaryStr.length; i++) {
+    bytes[i] = binaryStr.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function uint8ArrayToBase64(bytes) {
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function stripWavHeaderAndInspect(base64Str, reportedMime = "") {
+  const cleanB64 = String(base64Str || "").replace(/^data:[^;]+;base64,/i, "").trim();
+  const mimeMatch = /rate=(\d+)/i.exec(String(reportedMime || ""));
+  let sampleRate = mimeMatch ? Number(mimeMatch[1]) || 24000 : 24000;
+  let bytes;
+  try {
+    bytes = base64ToUint8Array(cleanB64);
+  } catch {
+    return null;
+  }
+  let pcmBytes = bytes;
+  // Unwrap RIFF/WAVE container if Gemini returns audio/wav instead of raw PCM
+  if (
+    bytes.length > 44 &&
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x41 && bytes[10] === 0x56 && bytes[11] === 0x45
+  ) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const wavSampleRate = view.getUint32(24, true);
+    if (wavSampleRate >= 8000 && wavSampleRate <= 48000) {
+      sampleRate = wavSampleRate;
+    }
+    let offset = 12;
+    while (offset + 8 <= bytes.length) {
+      const chunkId = String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+      const chunkSize = view.getUint32(offset + 4, true);
+      if (chunkId === "data") {
+        const start = offset + 8;
+        const end = Math.min(bytes.length, start + chunkSize);
+        pcmBytes = bytes.subarray(start, end);
+        break;
+      }
+      offset += 8 + chunkSize + (chunkSize % 2);
+    }
+  }
+  // Ensure 16-bit sample alignment
+  if (pcmBytes.length % 2 !== 0 && pcmBytes.length > 1) {
+    pcmBytes = pcmBytes.subarray(0, pcmBytes.length - 1);
+  }
+  if (pcmBytes.length < 4) return null;
+  return {
+    audioBase64: pcmBytes === bytes ? cleanB64 : uint8ArrayToBase64(pcmBytes),
+    sampleRate,
+    mimeType: "audio/pcm",
+    encoding: "pcm_s16le",
+    channels: 1
+  };
+}
+
 async function callWorkersAI(env, message, history, language, toolsJson, screenContext, extraContext = {}) {
   const model = env.CF_AI_MODEL || "@cf/meta/llama-3.1-8b-instruct";
+  const dedupedHistory = deduplicateTrailingUserMessage(history, message);
   const messages = [
     { role: "system", content: buildSystemPrompt(language, toolsJson, screenContext, extraContext) },
-    ...history.map((h) => ({
+    ...dedupedHistory.map((h) => ({
       role: h.role === "model" ? "assistant" : h.role,
       content: h.content
     })),
     { role: "user", content: message }
   ];
-  const res = await env.AI.run(model, {
-    messages,
-    max_tokens: 750,
-    temperature: 0.45
-  });
-  const text = typeof res?.response === "string" ? res.response : JSON.stringify(res || {});
-  return { provider: `cloudflare-ai:${model}`, rawText: text.trim() };
+  try {
+    const res = await env.AI.run(model, {
+      messages,
+      max_tokens: 750,
+      temperature: 0.45
+    });
+    const text = typeof res?.response === "string" ? res.response : JSON.stringify(res || {});
+    if (!text.trim()) {
+      throw new ProviderError("cloudflare-ai", "Workers AI returned an empty response", 502, "server", true);
+    }
+    return { provider: `cloudflare-ai:${model}`, rawText: text.trim() };
+  } catch (err) {
+    if (err instanceof ProviderError) throw err;
+    throw classifyUpstreamFailure("cloudflare-ai", 502, err?.message, err);
+  }
 }
 
 async function callOpenAI(env, message, history, language, toolsJson, screenContext, extraContext = {}) {
   const model = env.OPENAI_MODEL || "gpt-4o-mini";
-  const response = await fetch("https://api.openai.com/v1/responses", {
-    method: "POST",
-    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-    headers: {
-      Authorization: `Bearer ${env.OPENAI_API_KEY}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      model,
-      instructions: buildSystemPrompt(language, toolsJson, screenContext, extraContext),
-      input: [...history, { role: "user", content: message }],
-      max_output_tokens: 700,
-      store: false
-    })
-  });
+  const dedupedHistory = deduplicateTrailingUserMessage(history, message);
+  let response;
+  try {
+    response = await fetch("https://api.openai.com/v1/responses", {
+      method: "POST",
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      headers: {
+        Authorization: `Bearer ${env.OPENAI_API_KEY}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model,
+        instructions: buildSystemPrompt(language, toolsJson, screenContext, extraContext),
+        input: [...dedupedHistory, { role: "user", content: message }],
+        max_output_tokens: 700,
+        store: false
+      })
+    });
+  } catch (err) {
+    throw classifyUpstreamFailure("openai", 504, err?.message, err);
+  }
   const raw = await response.text();
   let parsed = {};
   try {
@@ -454,7 +599,7 @@ async function callOpenAI(env, message, history, language, toolsJson, screenCont
     parsed = {};
   }
   if (!response.ok) {
-    throw new Error(parsed?.error?.message || `OpenAI HTTP ${response.status}`);
+    throw classifyUpstreamFailure("openai", response.status, parsed?.error?.message || `OpenAI HTTP ${response.status}`);
   }
   let text = parsed.output_text || "";
   if (!text && Array.isArray(parsed.output)) {
@@ -464,6 +609,9 @@ async function callOpenAI(env, message, history, language, toolsJson, screenCont
       }
     }
   }
+  if (!text.trim()) {
+    throw new ProviderError("openai", "OpenAI returned an empty output", 502, "server", true);
+  }
   return { provider: `openai:${model}`, rawText: text.trim() };
 }
 
@@ -471,33 +619,42 @@ async function callGeminiRest(env, message, history, language, toolsJson, screen
   const candidateModel = typeof requestedModel === "string" ? requestedModel.trim() : "";
   const model = ALLOWED_GEMINI_MODELS.has(candidateModel)
     ? candidateModel
-    : (env.GEMINI_MODEL || "gemini-3.8-flash");
+    : (env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL);
+  const dedupedHistory = deduplicateTrailingUserMessage(history, message);
   const contents = [
-    ...history.map((h) => ({
+    ...dedupedHistory.map((h) => ({
       role: h.role === "assistant" ? "model" : "user",
       parts: [{ text: h.content }]
     })),
     { role: "user", parts: [{ text: message }] }
   ];
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
-  const response = await fetch(url, {
-    method: "POST",
-    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: buildSystemPrompt(language, toolsJson, screenContext, extraContext) }] },
-      contents,
-      generationConfig: {
-        responseMimeType: "application/json",
-        maxOutputTokens: 750
-      }
-    })
-  });
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: buildSystemPrompt(language, toolsJson, screenContext, extraContext) }] },
+        contents,
+        generationConfig: {
+          responseMimeType: "application/json",
+          maxOutputTokens: 750
+        }
+      })
+    });
+  } catch (err) {
+    throw classifyUpstreamFailure("gemini", 504, err?.message, err);
+  }
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(data?.error?.message || `Gemini HTTP ${response.status}`);
+    throw classifyUpstreamFailure("gemini", response.status, data?.error?.message || `Gemini HTTP ${response.status}`);
   }
   const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+  if (!text.trim()) {
+    throw new ProviderError("gemini", "Gemini returned an empty output", 502, "server", true);
+  }
   return { provider: `gemini:${model}`, rawText: text.trim() };
 }
 
@@ -773,28 +930,32 @@ export default {
     if ((pathname === "/health" || pathname === "/") && request.method === "GET") {
       const authConfigured = Boolean(typeof env?.ULTRA_AUTH_TOKEN === "string" && env.ULTRA_AUTH_TOKEN.trim());
       const devMode = String(env?.DEV_ALLOW_UNAUTHENTICATED || "false").trim().toLowerCase() === "true";
-      const aiConfigured = Boolean(env?.AI);
+      const workersAiConfigured = Boolean(env?.AI);
       const geminiConfigured = Boolean(typeof env?.GEMINI_API_KEY === "string" && env.GEMINI_API_KEY.trim());
       const openaiConfigured = Boolean(typeof env?.OPENAI_API_KEY === "string" && env.OPENAI_API_KEY.trim());
+      const ttsModel = env?.GEMINI_TTS_MODEL || DEFAULT_GEMINI_TTS_MODEL;
       return respond({
         ok: true,
         status: "online",
         service: "ultra-ai-voice",
-        displayName: "ULTRA AI Voice & Agent Gateway",
+        displayName: "ULTRA AI Voice",
         version: WORKER_VERSION,
         workerUrl: WORKER_BASE_URL,
         authConfigured,
         devMode: !authConfigured && devMode,
-        aiConfigured,
+        aiConfigured: workersAiConfigured || geminiConfigured || openaiConfigured,
+        workersAiConfigured,
         geminiConfigured,
         openaiConfigured,
         d1Configured: Boolean(env?.DB),
         kvConfigured: Boolean(env?.ULTRA_KV),
+        ttsModel,
+        toolCount: Object.keys(TOOL_SCHEMAS).length,
         providers: {
-          workersAi: aiConfigured,
+          workersAi: workersAiConfigured,
           openai: openaiConfigured,
           gemini: geminiConfigured,
-          whisper: aiConfigured || geminiConfigured,
+          whisper: workersAiConfigured || geminiConfigured,
           neuralTts: geminiConfigured || openaiConfigured
         }
       });
@@ -802,11 +963,338 @@ export default {
 
     const auth = authorizeRequest(request, env, url);
     if (!auth.authorized) {
-      return respond({ ok: false, error: auth.error }, auth.status || 401);
+      return respond({ ok: false, errorType: "auth", error: auth.error }, auth.status || 401);
+    }
+
+    if (pathname === "/api/status" && request.method === "GET") {
+      const workersAiConfigured = Boolean(env?.AI);
+      const geminiConfigured = Boolean(typeof env?.GEMINI_API_KEY === "string" && env.GEMINI_API_KEY.trim());
+      const openaiConfigured = Boolean(typeof env?.OPENAI_API_KEY === "string" && env.OPENAI_API_KEY.trim());
+      return respond({
+        ok: true,
+        status: "online",
+        service: "ultra-ai-voice",
+        displayName: "ULTRA AI Voice",
+        version: WORKER_VERSION,
+        authMode: auth.mode,
+        defaultProvider: env?.DEFAULT_PROVIDER || "auto",
+        models: {
+          geminiDefault: env?.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
+          geminiAllowed: Array.from(ALLOWED_GEMINI_MODELS),
+          geminiTranscribe: env?.GEMINI_TRANSCRIBE_MODEL || DEFAULT_GEMINI_TRANSCRIBE_MODEL,
+          geminiTts: env?.GEMINI_TTS_MODEL || DEFAULT_GEMINI_TTS_MODEL,
+          openaiDefault: env?.OPENAI_MODEL || "gpt-4o-mini",
+          openaiTts: env?.OPENAI_TTS_MODEL || "tts-1",
+          cloudflareDefault: env?.CF_AI_MODEL || "@cf/meta/llama-3.1-8b-instruct"
+        },
+        bindings: {
+          workersAi: workersAiConfigured,
+          d1Database: Boolean(env?.DB),
+          kvRateLimit: Boolean(env?.ULTRA_KV),
+          geminiConfigured,
+          openaiConfigured
+        },
+        toolCount: Object.keys(TOOL_SCHEMAS).length,
+        endpoints: [
+          "/",
+          "/health",
+          "/api/status",
+          "/api/voice",
+          "/api/tts",
+          "/api/transcribe",
+          "/api/research",
+          "/api/memory",
+          "/api/awareness",
+          "/api/automation",
+          "/api/execute",
+          "/api/tools",
+          "/api/tools/validate",
+          "/api/tasks",
+          "/api/audit"
+        ]
+      });
     }
 
     if (pathname === "/api/tools" && request.method === "GET") {
-      return respond({ ok: true, tools: TOOL_SCHEMAS });
+      return respond({ ok: true, toolCount: Object.keys(TOOL_SCHEMAS).length, tools: TOOL_SCHEMAS });
+    }
+
+    if (pathname === "/api/execute" && request.method === "POST") {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return respond({ ok: false, errorType: "validation", error: "Invalid JSON body" }, 400);
+      }
+      const toolId = String(body.toolId || "").trim();
+      if (!toolId) {
+        return respond({ ok: false, errorType: "validation", error: "toolId is required" }, 400);
+      }
+      let args = {};
+      if (typeof body.argsJson === "string") {
+        try {
+          args = JSON.parse(body.argsJson || "{}");
+        } catch {
+          return respond({ ok: false, errorType: "validation", error: "Invalid argsJson" }, 400);
+        }
+      } else if (body.args && typeof body.args === "object") {
+        args = body.args;
+      }
+      const validation = validateToolCall(toolId, args);
+      if (!validation.valid) {
+        return respond({
+          ok: false,
+          errorType: "validation",
+          toolId,
+          riskLevel: validation.riskLevel,
+          errors: validation.errors,
+          error: validation.errors.join("; ")
+        }, 422);
+      }
+      const confirmed = Boolean(body.confirmed);
+      if (validation.riskLevel === "HIGH" && !confirmed) {
+        await recordAuditSafe(env, {
+          userId: String(body.userId || "device"),
+          toolId,
+          riskLevel: validation.riskLevel,
+          status: "CONFIRMATION_REQUIRED",
+          summary: `Confirmation required before executing ${toolId}`
+        });
+        return respond({
+          ok: false,
+          requiresConfirmation: true,
+          toolId,
+          riskLevel: validation.riskLevel,
+          error: `Explicit confirmation required for high-risk tool '${toolId}'.`
+        }, 403);
+      }
+      await recordAuditSafe(env, {
+        userId: String(body.userId || "device"),
+        toolId,
+        riskLevel: validation.riskLevel,
+        status: "VALIDATED",
+        summary: `Tool ${toolId} validated for device execution`
+      });
+      return respond({
+        ok: true,
+        validated: true,
+        executionTarget: "android_device",
+        toolId,
+        riskLevel: validation.riskLevel,
+        args,
+        message: `Validated '${toolId}' (${validation.riskLevel}); ready for on-device Android TaskExecutor.`
+      });
+    }
+
+    if (pathname === "/api/awareness" && request.method === "POST") {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return respond({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+      const batteryPercent = Number.isFinite(Number(body.batteryPercent)) ? Number(body.batteryPercent) : -1;
+      const isCharging = Boolean(body.charging);
+      const isOnline = body.online !== undefined ? Boolean(body.online) : true;
+      const networkType = String(body.networkType || "unknown").slice(0, 32);
+      const activePackage = String(body.activePackage || "").slice(0, 120);
+      const language = String(body.language || "Auto").slice(0, 40);
+      const recommendations = [];
+      if (!isOnline) {
+        recommendations.push("Use OfflineAssistantEngine for local commands, math, and app launches.");
+      }
+      if (batteryPercent >= 0 && batteryPercent <= 20 && !isCharging) {
+        recommendations.push("Battery is low (<21%); enable battery-conscious listening and prefer turbo replies.");
+      }
+      if (activePackage) {
+        recommendations.push(`Context active app: ${activePackage}.`);
+      }
+      return respond({
+        ok: true,
+        serverTime: new Date().toISOString(),
+        awareness: {
+          networkType,
+          online: isOnline,
+          batteryPercent,
+          charging: isCharging,
+          activePackage,
+          language
+        },
+        recommendations
+      });
+    }
+
+    if (pathname === "/api/memory" && request.method === "POST") {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return respond({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+      const operation = String(body.operation || "list").toLowerCase().trim();
+      const userId = String(body.userId || "device").slice(0, 64);
+
+      if (!env.DB) {
+        return respond({
+          ok: false,
+          dbConfigured: false,
+          error: "D1 database (DB) is not bound on this Worker. Local Android encrypted Room vault remains active."
+        }, 503);
+      }
+
+      try {
+        if (operation === "save") {
+          const title = String(body.title || "").trim().slice(0, 80);
+          const content = String(body.content || "").trim().slice(0, 600);
+          const category = String(body.category || "KNOWLEDGE").toUpperCase().slice(0, 32);
+          if (!title || !content) {
+            return respond({ ok: false, error: "Both title and content are required" }, 400);
+          }
+          if (containsSensitiveMemoryData(title) || containsSensitiveMemoryData(content)) {
+            return respond({
+              ok: false,
+              blockedByPrivacyGuard: true,
+              error: "Blocked by PrivacyGuard: passwords, OTP codes, and API tokens cannot be stored."
+            }, 422);
+          }
+          const id = String(body.id || "").trim() || `mem_${crypto.randomUUID().slice(0, 12)}`;
+          const now = Date.now();
+          const ttlDays = Math.max(1, Math.min(365, Number(body.ttlDays || 30)));
+          const expiresAt = now + ttlDays * 86_400_000;
+          await env.DB.prepare(
+            "INSERT INTO memory_snapshots (id, user_id, category, title, content_redacted, expires_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) " +
+              "ON CONFLICT(id) DO UPDATE SET category = excluded.category, title = excluded.title, content_redacted = excluded.content_redacted, expires_at = excluded.expires_at, updated_at = excluded.updated_at"
+          )
+            .bind(id, userId, category, title, content, expiresAt, now)
+            .run();
+          return respond({ ok: true, operation: "save", id, category, title, updatedAt: now }, 201);
+        }
+
+        if (operation === "delete") {
+          const id = String(body.id || "").trim();
+          const query = String(body.query || "").trim();
+          if (id) {
+            const res = await env.DB.prepare("DELETE FROM memory_snapshots WHERE id = ?1 AND user_id = ?2").bind(id, userId).run();
+            return respond({ ok: true, operation: "delete", deleted: res.meta?.changes || 0 });
+          }
+          if (query) {
+            const like = `%${query}%`;
+            const res = await env.DB.prepare(
+              "DELETE FROM memory_snapshots WHERE user_id = ?1 AND (title LIKE ?2 OR content_redacted LIKE ?2)"
+            ).bind(userId, like).run();
+            return respond({ ok: true, operation: "delete", deleted: res.meta?.changes || 0 });
+          }
+          return respond({ ok: false, error: "Provide id or query to delete memory" }, 400);
+        }
+
+        if (operation === "clear") {
+          const res = await env.DB.prepare("DELETE FROM memory_snapshots WHERE user_id = ?1").bind(userId).run();
+          return respond({ ok: true, operation: "clear", deleted: res.meta?.changes || 0 });
+        }
+
+        if (operation === "search") {
+          const query = String(body.query || "").trim();
+          const like = `%${query}%`;
+          const rows = await env.DB.prepare(
+            "SELECT id, category, title, content_redacted, expires_at, updated_at FROM memory_snapshots " +
+              "WHERE user_id = ?1 AND (expires_at IS NULL OR expires_at = 0 OR expires_at > ?2) " +
+              "AND (title LIKE ?3 OR content_redacted LIKE ?3 OR category LIKE ?3) " +
+              "ORDER BY updated_at DESC LIMIT 30"
+          )
+            .bind(userId, Date.now(), like)
+            .all();
+          return respond({ ok: true, operation: "search", memories: rows.results || [] });
+        }
+
+        // Default: list or export
+        const rows = await env.DB.prepare(
+          "SELECT id, category, title, content_redacted, expires_at, updated_at FROM memory_snapshots " +
+            "WHERE user_id = ?1 AND (expires_at IS NULL OR expires_at = 0 OR expires_at > ?2) " +
+            "ORDER BY updated_at DESC LIMIT 50"
+        )
+          .bind(userId, Date.now())
+          .all();
+        return respond({ ok: true, operation, exportedAt: new Date().toISOString(), memories: rows.results || [] });
+      } catch (err) {
+        logStructured("error", "d1_memory_failed", { message: err?.message || "d1 error" });
+        return respond({ ok: false, error: "Memory database operation failed" }, 500);
+      }
+    }
+
+    if (pathname === "/api/automation" && request.method === "POST") {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return respond({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+      const operation = String(body.operation || "list").toLowerCase().trim();
+      const userId = String(body.userId || "device").slice(0, 64);
+
+      if (!env.DB) {
+        return respond({
+          ok: false,
+          dbConfigured: false,
+          error: "D1 database (DB) is not bound on this Worker. Local Room automation rules remain active."
+        }, 503);
+      }
+
+      try {
+        if (operation === "add") {
+          const name = String(body.name || "").trim().slice(0, 100);
+          const actionTool = String(body.actionTool || "open_app").trim();
+          if (!name) return respond({ ok: false, error: "Automation rule name is required" }, 400);
+          if (!TOOL_SCHEMAS[actionTool]) {
+            return respond({ ok: false, error: `Unknown actionTool '${actionTool}'` }, 422);
+          }
+          const id = `rule_${crypto.randomUUID().slice(0, 12)}`;
+          const now = Date.now();
+          await env.DB.prepare(
+            "INSERT INTO automation_rules (id, user_id, name, description, trigger_type, action_tool, action_args_json, enabled, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+          )
+            .bind(
+              id,
+              userId,
+              name,
+              String(body.description || "User-approved workflow").slice(0, 400),
+              String(body.triggerType || "MANUAL_WORKFLOW").slice(0, 40),
+              actionTool,
+              JSON.stringify(body.actionArgs || {}).slice(0, 1000),
+              body.enabled === false ? 0 : 1,
+              now
+            )
+            .run();
+          return respond({ ok: true, operation: "add", id, name, actionTool, updatedAt: now }, 201);
+        }
+
+        if (operation === "toggle") {
+          const id = String(body.id || "").trim();
+          if (!id) return respond({ ok: false, error: "Rule id is required" }, 400);
+          const nextEnabled = body.enabled ? 1 : 0;
+          const res = await env.DB.prepare(
+            "UPDATE automation_rules SET enabled = ?1, updated_at = ?2 WHERE id = ?3 AND user_id = ?4"
+          ).bind(nextEnabled, Date.now(), id, userId).run();
+          if ((res.meta?.changes || 0) === 0) {
+            return respond({ ok: false, error: "Automation rule not found" }, 404);
+          }
+          return respond({ ok: true, operation: "toggle", id, enabled: Boolean(nextEnabled) });
+        }
+
+        if (operation === "delete") {
+          const id = String(body.id || "").trim();
+          if (!id) return respond({ ok: false, error: "Rule id is required" }, 400);
+          const res = await env.DB.prepare("DELETE FROM automation_rules WHERE id = ?1 AND user_id = ?2").bind(id, userId).run();
+          return respond({ ok: true, operation: "delete", deleted: res.meta?.changes || 0 });
+        }
+
+        const rows = await env.DB.prepare(
+          "SELECT id, name, description, trigger_type, action_tool, action_args_json, enabled, updated_at FROM automation_rules WHERE user_id = ?1 ORDER BY updated_at DESC LIMIT 50"
+        ).bind(userId).all();
+        return respond({ ok: true, operation: "list", rules: rows.results || [] });
+      } catch (err) {
+        logStructured("error", "d1_automation_failed", { message: err?.message || "d1 error" });
+        return respond({ ok: false, error: "Automation database operation failed" }, 500);
+      }
     }
 
     if (pathname === "/api/tools/validate" && request.method === "POST") {
@@ -1035,10 +1523,15 @@ export default {
       const rate = await checkRateLimit(request, env);
       const rateHeaders = rate.remaining !== null ? { "X-RateLimit-Remaining": String(rate.remaining) } : {};
       if (!rate.allowed) {
-        return respond({ ok: false, error: "Rate limit exceeded. Retry in a minute.", limit: rate.limit }, 429, rateHeaders);
+        return respond({ ok: false, errorType: "quota", error: "Rate limit exceeded. Retry in a minute.", limit: rate.limit }, 429, rateHeaders);
       }
       if (!env.GEMINI_API_KEY && !env.OPENAI_API_KEY) {
-        return respond({ ok: false, fallback: true, error: "Neural TTS requires GEMINI_API_KEY or OPENAI_API_KEY on Worker." }, 503, rateHeaders);
+        return respond({
+          ok: false,
+          fallback: true,
+          errorType: "config",
+          error: "Neural TTS requires GEMINI_API_KEY or OPENAI_API_KEY on Worker."
+        }, 503, rateHeaders);
       }
       let body;
       try {
@@ -1050,10 +1543,15 @@ export default {
       if (!text) return respond({ ok: false, error: "Empty TTS text" }, 400, rateHeaders);
       const gender = String(body.gender || "FEMALE").toUpperCase();
       const languageHint = String(body.language || "Auto").slice(0, 40);
+      const preferredTtsProvider = String(body.provider || "auto").toLowerCase();
 
-      if (env.GEMINI_API_KEY) {
+      const tryGeminiTts = preferredTtsProvider !== "openai" && Boolean(env.GEMINI_API_KEY);
+      const tryOpenAiTts = preferredTtsProvider !== "gemini" && Boolean(env.OPENAI_API_KEY);
+      let lastTtsError = null;
+
+      if (tryGeminiTts) {
         try {
-          const ttsModel = env.GEMINI_TTS_MODEL || "gemini-3.1-flash-tts-preview";
+          const ttsModel = env.GEMINI_TTS_MODEL || DEFAULT_GEMINI_TTS_MODEL;
           const voiceName = gender === "MALE" ? "Puck" : "Sulafat";
           const gUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(ttsModel)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
           const res = await fetch(gUrl, {
@@ -1082,23 +1580,37 @@ export default {
             const parts = data?.candidates?.[0]?.content?.parts || [];
             const audioPart = parts.find((p) => p?.inlineData?.data);
             if (audioPart?.inlineData?.data) {
-              return respond({
-                ok: true,
-                provider: `gemini:${ttsModel}`,
-                sampleRate: 24000,
-                audioBase64: audioPart.inlineData.data
-              }, 200, rateHeaders);
+              const inspected = stripWavHeaderAndInspect(
+                audioPart.inlineData.data,
+                audioPart.inlineData.mimeType || "audio/pcm;rate=24000"
+              );
+              if (inspected) {
+                return respond({
+                  ok: true,
+                  provider: `gemini:${ttsModel}`,
+                  mimeType: inspected.mimeType,
+                  encoding: inspected.encoding,
+                  channels: inspected.channels,
+                  sampleRate: inspected.sampleRate,
+                  audioBase64: inspected.audioBase64
+                }, 200, rateHeaders);
+              }
             }
+            lastTtsError = new ProviderError("gemini-tts", "Gemini TTS returned invalid or empty audio", 502, "server", true);
+          } else {
+            lastTtsError = classifyUpstreamFailure("gemini-tts", res.status, data?.error?.message || `Gemini TTS HTTP ${res.status}`);
+            logStructured("warn", "gemini_tts_http_error", { status: res.status, errorType: lastTtsError.errorType });
           }
-          logStructured("warn", "gemini_tts_http_error", { status: res.status });
         } catch (err) {
+          lastTtsError = classifyUpstreamFailure("gemini-tts", 504, err?.message, err);
           logStructured("warn", "gemini_tts_failed", { message: err?.message || "unknown" });
         }
       }
 
-      if (env.OPENAI_API_KEY) {
+      if (tryOpenAiTts || (preferredTtsProvider === "gemini" && body.allowFallback === true && env.OPENAI_API_KEY)) {
         try {
           const oaiVoice = gender === "MALE" ? "onyx" : "nova";
+          const oaiModel = env.OPENAI_TTS_MODEL || "tts-1";
           const res = await fetch("https://api.openai.com/v1/audio/speech", {
             method: "POST",
             signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
@@ -1107,33 +1619,46 @@ export default {
               "Content-Type": "application/json"
             },
             body: JSON.stringify({
-              model: env.OPENAI_TTS_MODEL || "tts-1",
+              model: oaiModel,
               voice: oaiVoice,
               input: text,
               response_format: "pcm"
             })
           });
           if (res.ok) {
-            const buf = new Uint8Array(await res.arrayBuffer());
-            let bin = "";
-            const chunk = 0x8000;
-            for (let i = 0; i < buf.length; i += chunk) {
-              bin += String.fromCharCode(...buf.subarray(i, i + chunk));
+            let buf = new Uint8Array(await res.arrayBuffer());
+            if (buf.length % 2 !== 0 && buf.length > 1) {
+              buf = buf.subarray(0, buf.length - 1);
             }
-            return respond({
-              ok: true,
-              provider: "openai:tts-1",
-              sampleRate: 24000,
-              audioBase64: btoa(bin)
-            }, 200, rateHeaders);
+            if (buf.length >= 4) {
+              return respond({
+                ok: true,
+                provider: `openai:${oaiModel}`,
+                mimeType: "audio/pcm",
+                encoding: "pcm_s16le",
+                channels: 1,
+                sampleRate: 24000,
+                audioBase64: uint8ArrayToBase64(buf)
+              }, 200, rateHeaders);
+            }
+            lastTtsError = new ProviderError("openai-tts", "OpenAI TTS returned empty PCM audio", 502, "server", true);
+          } else {
+            const errText = await res.text().catch(() => "");
+            lastTtsError = classifyUpstreamFailure("openai-tts", res.status, errText || `OpenAI TTS HTTP ${res.status}`);
+            logStructured("warn", "openai_tts_http_error", { status: res.status, errorType: lastTtsError.errorType });
           }
-          logStructured("warn", "openai_tts_http_error", { status: res.status });
         } catch (err) {
+          lastTtsError = classifyUpstreamFailure("openai-tts", 504, err?.message, err);
           logStructured("warn", "openai_tts_failed", { message: err?.message || "unknown" });
         }
       }
 
-      return respond({ ok: false, fallback: true, error: "Neural TTS unavailable" }, 502, rateHeaders);
+      return respond({
+        ok: false,
+        fallback: true,
+        errorType: lastTtsError?.errorType || "server",
+        error: lastTtsError?.message || "Neural TTS unavailable"
+      }, lastTtsError?.httpStatus || 502, rateHeaders);
     }
 
     if (pathname === "/api/research" && request.method === "POST") {
@@ -1198,13 +1723,14 @@ export default {
     const rate = await checkRateLimit(request, env);
     const rateHeaders = rate.remaining !== null ? { "X-RateLimit-Remaining": String(rate.remaining) } : {};
     if (!rate.allowed) {
-      return respond({ ok: false, error: "Rate limit exceeded. Retry in a minute.", limit: rate.limit }, 429, rateHeaders);
+      return respond({ ok: false, errorType: "quota", error: "Rate limit exceeded. Retry in a minute.", limit: rate.limit }, 429, rateHeaders);
     }
 
     if (!env.AI && !env.OPENAI_API_KEY && !env.GEMINI_API_KEY) {
       logStructured("error", "missing_ai_providers");
       return respond({
         ok: false,
+        errorType: "config",
         error: "Configure Cloudflare Workers AI [ai] binding or GEMINI_API_KEY/OPENAI_API_KEY secret."
       }, 503, rateHeaders);
     }
@@ -1213,14 +1739,14 @@ export default {
     try {
       data = await request.json();
     } catch {
-      return respond({ ok: false, error: "Invalid JSON" }, 400, rateHeaders);
+      return respond({ ok: false, errorType: "validation", error: "Invalid JSON" }, 400, rateHeaders);
     }
 
     const message = String(data.message || data.prompt || "").trim();
-    if (!message) return respond({ ok: false, error: "Message is empty" }, 400, rateHeaders);
-    if (message.length > 4000) return respond({ ok: false, error: "Message too long" }, 413, rateHeaders);
+    if (!message) return respond({ ok: false, errorType: "validation", error: "Message is empty" }, 400, rateHeaders);
+    if (message.length > 4000) return respond({ ok: false, errorType: "validation", error: "Message too long" }, 413, rateHeaders);
 
-    const language = String(data.language || "English").slice(0, 40);
+    const language = String(data.language || "Auto").slice(0, 40);
     const requestedModel = typeof data.model === "string" ? data.model.trim() : "";
     const history = Array.isArray(data.history)
       ? data.history
@@ -1232,21 +1758,43 @@ export default {
           }))
       : [];
 
-    const preferred = String(data.provider || env.DEFAULT_PROVIDER || "auto").toLowerCase();
+    const preferredRaw = String(data.provider || env.DEFAULT_PROVIDER || "auto").toLowerCase().trim();
+    const allowFallback = Boolean(data.allowFallback);
+    const normalizedPreferred = preferredRaw === "workersai" ? "cloudflare" : preferredRaw;
+
     const orderMap = {
-      cloudflare: ["workersai", "gemini", "openai"],
-      workersai: ["workersai", "gemini", "openai"],
-      openai: ["openai", "gemini", "workersai"],
-      gemini: ["gemini", "openai", "workersai"],
+      cloudflare: allowFallback ? ["workersai", "gemini", "openai"] : ["workersai"],
+      openai: allowFallback ? ["openai", "gemini", "workersai"] : ["openai"],
+      gemini: allowFallback ? ["gemini", "openai", "workersai"] : ["gemini"],
       auto: ["gemini", "openai", "workersai"]
     };
-    const desiredOrder = orderMap[preferred] || orderMap.auto;
+    const desiredOrder = orderMap[normalizedPreferred] || orderMap.auto;
     const available = {
       gemini: Boolean(env.GEMINI_API_KEY),
       openai: Boolean(env.OPENAI_API_KEY),
       workersai: Boolean(env.AI)
     };
+
+    if (normalizedPreferred !== "auto" && !allowFallback) {
+      const targetKey = normalizedPreferred === "cloudflare" ? "workersai" : normalizedPreferred;
+      if (!available[targetKey]) {
+        return respond({
+          ok: false,
+          errorType: "config",
+          requestedProvider: normalizedPreferred,
+          error: `Requested provider '${normalizedPreferred}' is not configured on this Worker.`
+        }, 503, rateHeaders);
+      }
+    }
+
     const attempts = desiredOrder.filter((p) => available[p]);
+    if (attempts.length === 0) {
+      return respond({
+        ok: false,
+        errorType: "config",
+        error: "No matching AI provider is configured on this Worker."
+      }, 503, rateHeaders);
+    }
 
     const toolsJson = typeof data.tools === "string" ? data.tools : JSON.stringify(data.tools || []);
     const screenContext = typeof data.screenContext === "string" ? data.screenContext : "";
@@ -1256,8 +1804,11 @@ export default {
       awarenessContext: typeof data.awarenessContext === "string" ? data.awarenessContext : ""
     };
 
+    const startedAt = Date.now();
+    const attemptedProviders = [];
     let lastError = null;
     for (const provider of attempts) {
+      attemptedProviders.push(provider);
       try {
         const result = provider === "gemini"
           ? await callGeminiRest(env, message, history, language, toolsJson, screenContext, requestedModel, extraContext)
@@ -1268,6 +1819,10 @@ export default {
         return respond({
           ok: true,
           provider: result.provider,
+          usedProvider: provider,
+          requestedProvider: normalizedPreferred,
+          attemptedProviders,
+          latencyMs: Date.now() - startedAt,
           reply: decision.reply,
           thoughtSummary: decision.thoughtSummary,
           nextActionNeeded: decision.nextActionNeeded,
@@ -1275,19 +1830,39 @@ export default {
           rateRemaining: rate.remaining
         }, 200, rateHeaders);
       } catch (err) {
-        lastError = err;
+        lastError = err instanceof ProviderError
+          ? err
+          : classifyUpstreamFailure(provider, 502, err?.message, err);
         logStructured("warn", "provider_attempt_failed", {
           provider,
-          message: err?.message || "unknown error"
+          errorType: lastError.errorType,
+          httpStatus: lastError.httpStatus,
+          message: lastError.message
         });
       }
     }
 
-    logStructured("error", "all_providers_failed", { message: lastError?.message || "unknown" });
+    logStructured("error", "all_providers_failed", {
+      requestedProvider: normalizedPreferred,
+      attemptedProviders,
+      errorType: lastError?.errorType || "server",
+      message: lastError?.message || "unknown"
+    });
     return respond({
       ok: false,
-      error: "AI provider request failed",
+      requestedProvider: normalizedPreferred,
+      attemptedProviders,
+      errorType: lastError?.errorType || "server",
+      provider_code: lastError?.errorType || "server",
+      provider_message: String(lastError?.message || "Unknown error").slice(0, 300),
+      error: lastError?.errorType === "auth"
+        ? "Upstream AI provider authentication failed"
+        : lastError?.errorType === "quota"
+          ? "Upstream AI quota exhausted"
+          : lastError?.errorType === "timeout"
+            ? "Upstream AI request timed out"
+            : "AI provider request failed",
       detail: String(lastError?.message || "Unknown error").slice(0, 300)
-    }, 502, rateHeaders);
+    }, lastError?.httpStatus || 502, rateHeaders);
   }
 };

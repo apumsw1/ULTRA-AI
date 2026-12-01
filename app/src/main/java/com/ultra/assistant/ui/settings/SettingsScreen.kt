@@ -110,6 +110,7 @@ fun SettingsScreen(
     onLaunchFloatingDot: () -> Unit,
     onUpdatePrivacyConfig: (Boolean, Boolean, Int, Boolean, Boolean, Boolean) -> Unit,
     onDeleteMemory: (String) -> Unit,
+    onExportMemories: () -> Unit = {},
     onClearAllMemories: () -> Unit,
     onStartNewChat: () -> Unit,
     onClearConversationHistory: () -> Unit,
@@ -221,8 +222,9 @@ fun SettingsScreen(
                             label = {
                                 Text(
                                     when (mode) {
-                                        AiProviderMode.AUTO -> "Auto (AI Studio + Worker)"
-                                        AiProviderMode.FIREBASE_AI -> "Gemini Only"
+                                        AiProviderMode.AUTO -> "Auto (Smart)"
+                                        AiProviderMode.GEMINI -> "Gemini"
+                                        AiProviderMode.OPENAI -> "OpenAI"
                                         AiProviderMode.CLOUDFLARE_WORKER -> "Cloudflare"
                                     }
                                 )
@@ -814,6 +816,15 @@ fun SettingsScreen(
                     ) {
                         Text("Purge Expired")
                     }
+                }
+                OutlinedButton(
+                    onClick = onExportMemories,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_export_memories_button")
+                ) {
+                    Text("Export Memories (JSON)")
                 }
                 OutlinedButton(
                     onClick = onClearAllMemories,

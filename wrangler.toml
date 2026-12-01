@@ -7,7 +7,9 @@ workers_dev = true
 DEFAULT_PROVIDER = "auto"
 DEV_ALLOW_UNAUTHENTICATED = "false"
 OPENAI_MODEL = "gpt-4o-mini"
+OPENAI_TTS_MODEL = "tts-1"
 GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
 CF_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct"
 RATE_LIMIT_PER_MIN = "45"
 

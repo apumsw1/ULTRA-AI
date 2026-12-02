@@ -17,16 +17,6 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
-
-/**
- * Dual-tier MemoryManager:
- * 1. Short-Term Memory (RAM-only): Active session conversation turns, session list, and tool audit logs
- *    remain bounded in RAM and clear when the app session closes (never leaked to cloud).
- * 2. Long-Term Memory (Opt-in Local Room + FTS4 + Semantic Vector Index):
- *    When `longTermMemoryEnabled` is true, user preferences, instructions, projects, and explicit
- *    "remember" items persist locally in Room with optional AES-256-GCM encryption via MemoryCrypto.
- *    PrivacyGuard strictly blocks passwords, OTPs, API tokens, and SMS/notification sources.
- */
 import com.ultra.assistant.data.UltraSettings
 import kotlinx.coroutines.flow.first
 
@@ -62,7 +52,8 @@ class MemoryManager(
     private val _ephemeralSessions = MutableStateFlow<List<ConversationSessionEntity>>(emptyList())
     val sessionsFlow: Flow<List<ConversationSessionEntity>> = _ephemeralSessions.asStateFlow()
 
-    private val _ephemeralMessages = MutableStateFlow<Map<String, List<ConversationMessageEntity>>>(emptyMap())
+    private val _ephemeralMessages =
+        MutableStateFlow<Map<String, List<ConversationMessageEntity>>>(emptyMap())
 
     @OptIn(ExperimentalCoroutinesApi::class)
     val conversationFlow: Flow<List<ConversationMessageEntity>> =
@@ -99,8 +90,9 @@ class MemoryManager(
             createdAtMillis = now,
             updatedAtMillis = now
         )
-        _ephemeralSessions.value = (listOf(session) + _ephemeralSessions.value.filterNot { it.id == newId })
-            .take(MAX_RAM_SESSIONS)
+        _ephemeralSessions.value =
+            (listOf(session) + _ephemeralSessions.value.filterNot { it.id == newId })
+                .take(MAX_RAM_SESSIONS)
         _activeSessionId.value = newId
         return newId
     }
@@ -117,11 +109,6 @@ class MemoryManager(
         }
     }
 
-    /**
-     * Saves a memory item after PrivacyGuard filtering and deduplication/contradiction resolution.
-     * Persists to Room when `longTermMemoryEnabled` is true (unless category is `SESSION_NOTE` and persistent=false),
-     * otherwise stores safely in bounded session RAM.
-     */
     suspend fun saveMemory(
         category: String,
         title: String,
@@ -135,6 +122,7 @@ class MemoryManager(
         if (!PrivacyGuard.isEligibleForAutoMemory(source, content)) {
             return false
         }
+
         val now = System.currentTimeMillis()
         val safeTitle = PrivacyGuard.redact(title).trim().take(80).ifBlank { "Memory" }
         val safeContent = PrivacyGuard.redact(content).trim().take(500)
@@ -147,7 +135,13 @@ class MemoryManager(
 
         if (!persistent || !settingsRepository.longTermMemoryEnabled()) {
             val ramExisting = _ephemeralMemories.value.map { it to it.content }
-            val dup = MemorySemanticIndex.findDuplicateOrContradiction(ramExisting, normalizedCategory, safeTitle, safeContent)
+            val dup = MemorySemanticIndex.findDuplicateOrContradiction(
+                ramExisting,
+                normalizedCategory,
+                safeTitle,
+                safeContent
+            )
+
             val record = MemoryRecordEntity(
                 id = dup?.id ?: "tmp_${UUID.randomUUID().toString().replace("-", "").take(12)}",
                 category = normalizedCategory,
@@ -165,8 +159,11 @@ class MemoryManager(
                 confidence = 0.9f,
                 pinned = pinned || (dup?.pinned == true)
             )
-            _ephemeralMemories.value = (listOf(record) + _ephemeralMemories.value.filterNot { it.id == record.id })
-                .take(MAX_SESSION_NOTES)
+
+            _ephemeralMemories.value =
+                (listOf(record) + _ephemeralMemories.value.filterNot { it.id == record.id })
+                    .take(MAX_SESSION_NOTES)
+
             return true
         }
 
@@ -175,6 +172,7 @@ class MemoryManager(
             val plain = decryptRecordIfNeeded(row)
             row to plain.content
         }
+
         val existingMatch = MemorySemanticIndex.findDuplicateOrContradiction(
             existing = decryptedRows,
             newCategory = normalizedCategory,
@@ -183,12 +181,17 @@ class MemoryManager(
         )
 
         val ttlDays = (ttlDaysOverride ?: settingsRepository.memoryTtlDays()).coerceIn(0, 3650)
-        val expiresAt = if (ttlDaysOverride == 0 || pinned) 0L else now + ttlDays.toLong() * 86_400_000L
+        val expiresAt =
+            if (ttlDaysOverride == 0 || pinned) 0L
+            else now + ttlDays.toLong() * 86_400_000L
+
         val shouldEncrypt = settingsRepository.encryptLongTermMemory()
-        val storedContent = if (shouldEncrypt) MemoryCrypto.encrypt(safeContent) else safeContent
+        val storedContent =
+            if (shouldEncrypt) MemoryCrypto.encrypt(safeContent) else safeContent
 
         val entity = MemoryRecordEntity(
-            id = existingMatch?.id ?: "mem_${UUID.randomUUID().toString().replace("-", "").take(14)}",
+            id = existingMatch?.id
+                ?: "mem_${UUID.randomUUID().toString().replace("-", "").take(14)}",
             category = normalizedCategory,
             title = safeTitle,
             content = storedContent,
@@ -204,17 +207,30 @@ class MemoryManager(
             confidence = 0.92f,
             pinned = pinned || (existingMatch?.pinned == true)
         )
+
         memoryDao.upsert(entity)
 
-        val settings = runCatching { settingsRepository.settingsFlow.first() }.getOrNull()
-        val syncAllowed = settings?.cloudSyncEnabled == true || settingsRepository.cloudSyncEnabled()
-        if (syncAllowed && d1CloudMemoryClient?.isUserSignedIn() == true) {
+        val settings = runCatching {
+            settingsRepository.settingsFlow.first()
+        }.getOrNull()
+
+        val syncAllowed =
+            settings?.cloudSyncEnabled == true || settingsRepository.cloudSyncEnabled()
+
+        // FIX: Capture nullable property in a local val before checking it.
+        val cloudClient = d1CloudMemoryClient
+
+        if (syncAllowed && cloudClient?.isUserSignedIn() == true) {
             val baseUrl = settings?.workerEndpoint ?: settingsRepository.workerEndpoint()
             val workerToken = settings?.workerAuthToken.orEmpty()
-            val encryptForCloud = settings?.encryptCloudMemory ?: settingsRepository.encryptCloudMemory()
-            val payloadContent = if (encryptForCloud) MemoryCrypto.encrypt(safeContent) else safeContent
+            val encryptForCloud =
+                settings?.encryptCloudMemory ?: settingsRepository.encryptCloudMemory()
+
+            val payloadContent =
+                if (encryptForCloud) MemoryCrypto.encrypt(safeContent) else safeContent
+
             val syncResult = runCatching {
-                d1CloudMemoryClient.saveSnapshot(
+                cloudClient.saveSnapshot(
                     baseUrl = baseUrl,
                     workerAuthToken = workerToken,
                     id = entity.id,
@@ -225,38 +241,55 @@ class MemoryManager(
                     ttlDays = ttlDays
                 )
             }.getOrElse { Result.failure(it) }
+
             if (syncResult.isSuccess) {
-                runCatching { memoryDao.upsert(entity.copy(syncedToCloud = true)) }
+                runCatching {
+                    memoryDao.upsert(entity.copy(syncedToCloud = true))
+                }
             }
         }
+
         return true
     }
 
-    /**
-     * Hybrid search combining FTS4 lexical index + 64-dim semantic vector cosine similarity
-     * + importance + recency decay + pin priority.
-     */
-    suspend fun searchMemories(query: String, limit: Int = 8): List<MemoryRecordEntity> {
+    suspend fun searchMemories(
+        query: String,
+        limit: Int = 8
+    ): List<MemoryRecordEntity> {
         val now = System.currentTimeMillis()
         val cleanQuery = query.trim()
         val persistedRows = memoryDao.getActiveMemories(now, 150)
+
         val ftsMatchedIds = if (cleanQuery.isNotBlank()) {
             val ftsQuery = MemorySemanticIndex.buildSafeFtsQuery(cleanQuery)
             if (ftsQuery.isNotBlank()) {
-                runCatching { memoryDao.searchFts(ftsQuery, now, 30).map { it.id }.toSet() }.getOrDefault(emptySet())
-            } else emptySet()
-        } else emptySet()
+                runCatching {
+                    memoryDao.searchFts(ftsQuery, now, 30).map { it.id }.toSet()
+                }.getOrDefault(emptySet())
+            } else {
+                emptySet()
+            }
+        } else {
+            emptySet()
+        }
 
-        val allRecords = (persistedRows.map { decryptRecordIfNeeded(it) } + _ephemeralMemories.value)
-            .distinctBy { it.id }
+        val allRecords = (
+            persistedRows.map { decryptRecordIfNeeded(it) } +
+                _ephemeralMemories.value
+            ).distinctBy { it.id }
 
         if (cleanQuery.isBlank()) {
             return allRecords
-                .sortedWith(compareByDescending<MemoryRecordEntity> { it.pinned }.thenByDescending { it.importance }.thenByDescending { it.updatedAtMillis })
+                .sortedWith(
+                    compareByDescending<MemoryRecordEntity> { it.pinned }
+                        .thenByDescending { it.importance }
+                        .thenByDescending { it.updatedAtMillis }
+                )
                 .take(limit.coerceIn(1, 30))
         }
 
         val queryVec = MemorySemanticIndex.embed(cleanQuery)
+
         val ranked = allRecords
             .map { rec ->
                 val score = MemorySemanticIndex.hybridScore(
@@ -276,54 +309,86 @@ class MemoryManager(
 
         ranked.forEach { rec ->
             if (!rec.id.startsWith("tmp_")) {
-                runCatching { memoryDao.markAccessed(rec.id, now) }
+                runCatching {
+                    memoryDao.markAccessed(rec.id, now)
+                }
             }
         }
+
         return ranked
     }
 
-    suspend fun getPromptContextMemories(limit: Int = 8, queryHint: String = ""): List<MemoryRecordEntity> {
+    suspend fun getPromptContextMemories(
+        limit: Int = 8,
+        queryHint: String = ""
+    ): List<MemoryRecordEntity> {
         return if (queryHint.isNotBlank()) {
             searchMemories(queryHint, limit)
         } else {
             val now = System.currentTimeMillis()
             val persisted = memoryDao.getActiveMemories(now, limit.coerceIn(1, 20))
                 .map { decryptRecordIfNeeded(it) }
-            (persisted + _ephemeralMemories.value).distinctBy { it.id }.take(limit.coerceIn(1, 20))
+
+            (persisted + _ephemeralMemories.value)
+                .distinctBy { it.id }
+                .take(limit.coerceIn(1, 20))
         }
     }
 
     suspend fun forgetMatching(query: String): Int {
         val clean = query.trim().lowercase()
         if (clean.isBlank()) return 0
+
         val now = System.currentTimeMillis()
-        val persisted = memoryDao.getActiveMemories(now, 200).map { decryptRecordIfNeeded(it) }
+        val persisted = memoryDao.getActiveMemories(now, 200)
+            .map { decryptRecordIfNeeded(it) }
+
         val tokens = MemorySemanticIndex.tokenize(clean)
         var removed = 0
+
         for (rec in persisted) {
             val hay = "${rec.title} ${rec.content} ${rec.category}".lowercase()
-            val match = hay.contains(clean) || (tokens.isNotEmpty() && tokens.all { hay.contains(it) })
+            val match = hay.contains(clean) ||
+                (tokens.isNotEmpty() && tokens.all { hay.contains(it) })
+
             if (match) {
                 memoryDao.deleteById(rec.id)
                 removed++
             }
         }
+
         val beforeRam = _ephemeralMemories.value.size
+
         _ephemeralMemories.value = _ephemeralMemories.value.filterNot { rec ->
             val hay = "${rec.title} ${rec.content}".lowercase()
-            hay.contains(clean) || (tokens.isNotEmpty() && tokens.all { hay.contains(it) })
+            hay.contains(clean) ||
+                (tokens.isNotEmpty() && tokens.all { hay.contains(it) })
         }
-        removed += (beforeRam - _ephemeralMemories.value.size)
-        if (removed > 0 && settingsRepository.cloudSyncEnabled() && d1CloudMemoryClient?.isUserSignedIn() == true) {
-            val settings = runCatching { settingsRepository.settingsFlow.first() }.getOrNull()
+
+        removed += beforeRam - _ephemeralMemories.value.size
+
+        // FIX: Capture nullable property in a local val before checking it.
+        val cloudClient = d1CloudMemoryClient
+
+        if (
+            removed > 0 &&
+            settingsRepository.cloudSyncEnabled() &&
+            cloudClient?.isUserSignedIn() == true
+        ) {
+            val settings = runCatching {
+                settingsRepository.settingsFlow.first()
+            }.getOrNull()
+
             runCatching {
-                d1CloudMemoryClient.deleteSnapshot(
-                    baseUrl = settings?.workerEndpoint ?: settingsRepository.workerEndpoint(),
+                cloudClient.deleteSnapshot(
+                    baseUrl = settings?.workerEndpoint
+                        ?: settingsRepository.workerEndpoint(),
                     workerAuthToken = settings?.workerAuthToken.orEmpty(),
                     query = query
                 )
             }
         }
+
         return removed
     }
 
@@ -334,18 +399,35 @@ class MemoryManager(
             }
             return
         }
+
         val existing = memoryDao.getById(id) ?: return
         memoryDao.setPinned(id, !existing.pinned, System.currentTimeMillis())
     }
 
     suspend fun deleteMemory(id: String) {
-        _ephemeralMemories.value = _ephemeralMemories.value.filterNot { it.id == id }
-        runCatching { memoryDao.deleteById(id) }
-        if (!id.startsWith("tmp_") && settingsRepository.cloudSyncEnabled() && d1CloudMemoryClient?.isUserSignedIn() == true) {
-            val settings = runCatching { settingsRepository.settingsFlow.first() }.getOrNull()
+        _ephemeralMemories.value =
+            _ephemeralMemories.value.filterNot { it.id == id }
+
+        runCatching {
+            memoryDao.deleteById(id)
+        }
+
+        // FIX: Capture nullable property in a local val before checking it.
+        val cloudClient = d1CloudMemoryClient
+
+        if (
+            !id.startsWith("tmp_") &&
+            settingsRepository.cloudSyncEnabled() &&
+            cloudClient?.isUserSignedIn() == true
+        ) {
+            val settings = runCatching {
+                settingsRepository.settingsFlow.first()
+            }.getOrNull()
+
             runCatching {
-                d1CloudMemoryClient.deleteSnapshot(
-                    baseUrl = settings?.workerEndpoint ?: settingsRepository.workerEndpoint(),
+                cloudClient.deleteSnapshot(
+                    baseUrl = settings?.workerEndpoint
+                        ?: settingsRepository.workerEndpoint(),
                     workerAuthToken = settings?.workerAuthToken.orEmpty(),
                     id = id
                 )
@@ -355,12 +437,26 @@ class MemoryManager(
 
     suspend fun clearAllMemories() {
         _ephemeralMemories.value = emptyList()
-        runCatching { memoryDao.clearAll() }
-        if (settingsRepository.cloudSyncEnabled() && d1CloudMemoryClient?.isUserSignedIn() == true) {
-            val settings = runCatching { settingsRepository.settingsFlow.first() }.getOrNull()
+
+        runCatching {
+            memoryDao.clearAll()
+        }
+
+        // FIX: Capture nullable property in a local val before checking it.
+        val cloudClient = d1CloudMemoryClient
+
+        if (
+            settingsRepository.cloudSyncEnabled() &&
+            cloudClient?.isUserSignedIn() == true
+        ) {
+            val settings = runCatching {
+                settingsRepository.settingsFlow.first()
+            }.getOrNull()
+
             runCatching {
-                d1CloudMemoryClient.clearAllSnapshots(
-                    baseUrl = settings?.workerEndpoint ?: settingsRepository.workerEndpoint(),
+                cloudClient.clearAllSnapshots(
+                    baseUrl = settings?.workerEndpoint
+                        ?: settingsRepository.workerEndpoint(),
                     workerAuthToken = settings?.workerAuthToken.orEmpty()
                 )
             }
@@ -368,7 +464,9 @@ class MemoryManager(
     }
 
     suspend fun purgeExpiredMemories(): Int {
-        return runCatching { memoryDao.purgeExpired(System.currentTimeMillis()) }.getOrDefault(0)
+        return runCatching {
+            memoryDao.purgeExpired(System.currentTimeMillis())
+        }.getOrDefault(0)
     }
 
     suspend fun pendingCloudSyncCount(): Int {
@@ -383,29 +481,71 @@ class MemoryManager(
         workerToken: String
     ): Result<Int> {
         val client = d1CloudMemoryClient
-            ?: return Result.failure(IllegalStateException("Cloud memory client unavailable"))
-        val settings = runCatching { settingsRepository.settingsFlow.first() }.getOrNull()
-        val syncEnabled = settings?.cloudSyncEnabled ?: settingsRepository.cloudSyncEnabled()
+            ?: return Result.failure(
+                IllegalStateException("Cloud memory client unavailable")
+            )
+
+        val settings = runCatching {
+            settingsRepository.settingsFlow.first()
+        }.getOrNull()
+
+        val syncEnabled =
+            settings?.cloudSyncEnabled ?: settingsRepository.cloudSyncEnabled()
+
         if (!syncEnabled) {
             return Result.success(0)
         }
+
         if (!client.isUserSignedIn()) {
-            return Result.failure(IllegalStateException("Google Sign-In required for Cloudflare D1 sync."))
+            return Result.failure(
+                IllegalStateException(
+                    "Google Sign-In required for Cloudflare D1 sync."
+                )
+            )
         }
+
         val effectiveUrl = UltraSettings.normalizeWorkerEndpoint(baseUrl)
         val now = System.currentTimeMillis()
-        val encryptForCloud = settings?.encryptCloudMemory ?: settingsRepository.encryptCloudMemory()
-        val defaultTtl = settings?.memoryTtlDays ?: settingsRepository.memoryTtlDays()
-        val pending = memoryDao.getActiveMemories(now, 100).filter { !it.syncedToCloud }
+
+        val encryptForCloud =
+            settings?.encryptCloudMemory ?: settingsRepository.encryptCloudMemory()
+
+        val defaultTtl =
+            settings?.memoryTtlDays ?: settingsRepository.memoryTtlDays()
+
+        val pending = memoryDao.getActiveMemories(now, 100)
+            .filter { !it.syncedToCloud }
+
         var syncedCount = 0
+
         for (row in pending) {
             val plain = decryptRecordIfNeeded(row)
-            if (!PrivacyGuard.isEligibleForAutoMemory("user", plain.content)) continue
-            val safeTitle = PrivacyGuard.redact(plain.title).trim().take(80).ifBlank { "Memory" }
-            val safeContent = PrivacyGuard.redact(plain.content).trim().take(500)
+
+            if (!PrivacyGuard.isEligibleForAutoMemory("user", plain.content)) {
+                continue
+            }
+
+            val safeTitle =
+                PrivacyGuard.redact(plain.title).trim().take(80).ifBlank { "Memory" }
+
+            val safeContent =
+                PrivacyGuard.redact(plain.content).trim().take(500)
+
             if (safeContent.isBlank()) continue
-            val payloadContent = if (encryptForCloud) MemoryCrypto.encrypt(safeContent) else safeContent
-            val ttlDays = if (row.expiresAtMillis <= 0L) 0 else ((row.expiresAtMillis - now) / 86_400_000L).toInt().coerceIn(1, 365)
+
+            val payloadContent =
+                if (encryptForCloud) MemoryCrypto.encrypt(safeContent)
+                else safeContent
+
+            val ttlDays =
+                if (row.expiresAtMillis <= 0L) {
+                    0
+                } else {
+                    ((row.expiresAtMillis - now) / 86_400_000L)
+                        .toInt()
+                        .coerceIn(1, 365)
+                }
+
             val res = client.saveSnapshot(
                 baseUrl = effectiveUrl,
                 workerAuthToken = workerToken,
@@ -416,12 +556,18 @@ class MemoryManager(
                 encrypted = encryptForCloud,
                 ttlDays = if (row.expiresAtMillis > 0L) ttlDays else defaultTtl
             )
+
             if (res.isFailure) {
-                return Result.failure(res.exceptionOrNull() ?: IllegalStateException("Cloud sync failed"))
+                return Result.failure(
+                    res.exceptionOrNull()
+                        ?: IllegalStateException("Cloud sync failed")
+                )
             }
+
             memoryDao.upsert(row.copy(syncedToCloud = true))
             syncedCount++
         }
+
         return Result.success(syncedCount)
     }
 
@@ -430,43 +576,76 @@ class MemoryManager(
         workerToken: String
     ): Result<Int> {
         val client = d1CloudMemoryClient
-            ?: return Result.failure(IllegalStateException("Cloud memory client unavailable"))
+            ?: return Result.failure(
+                IllegalStateException("Cloud memory client unavailable")
+            )
+
         if (!client.isUserSignedIn()) {
-            return Result.failure(IllegalStateException("Google Sign-In required for Cloudflare D1 pull."))
+            return Result.failure(
+                IllegalStateException(
+                    "Google Sign-In required for Cloudflare D1 pull."
+                )
+            )
         }
+
         val effectiveUrl = UltraSettings.normalizeWorkerEndpoint(baseUrl)
         val listRes = client.listSnapshots(effectiveUrl, workerToken)
+
         if (listRes.isFailure) {
-            return Result.failure(listRes.exceptionOrNull() ?: IllegalStateException("Cloud pull failed"))
+            return Result.failure(
+                listRes.exceptionOrNull()
+                    ?: IllegalStateException("Cloud pull failed")
+            )
         }
+
         val snapshots = listRes.getOrDefault(emptyList())
         val now = System.currentTimeMillis()
         val encryptLocal = settingsRepository.encryptLongTermMemory()
+
         var imported = 0
+
         for (snap in snapshots) {
-            val decrypted = if (snap.contentRedacted.startsWith("ENCv1:")) {
-                MemoryCrypto.decrypt(snap.contentRedacted)
-            } else {
-                snap.contentRedacted
-            }
-            if (decrypted == "[Encrypted on another device]" || !PrivacyGuard.isEligibleForAutoMemory("user", decrypted)) {
+            val decrypted =
+                if (snap.contentRedacted.startsWith("ENCv1:")) {
+                    MemoryCrypto.decrypt(snap.contentRedacted)
+                } else {
+                    snap.contentRedacted
+                }
+
+            if (
+                decrypted == "[Encrypted on another device]" ||
+                !PrivacyGuard.isEligibleForAutoMemory("user", decrypted)
+            ) {
                 continue
             }
-            val safeContent = PrivacyGuard.redact(decrypted).trim().take(500)
+
+            val safeContent =
+                PrivacyGuard.redact(decrypted).trim().take(500)
+
             if (safeContent.isBlank()) continue
+
             val existing = memoryDao.getById(snap.id)
+
             if (existing == null || snap.updatedAtMillis > existing.updatedAtMillis) {
-                val stored = if (encryptLocal) MemoryCrypto.encrypt(safeContent) else safeContent
+                val stored =
+                    if (encryptLocal) MemoryCrypto.encrypt(safeContent)
+                    else safeContent
+
                 val vectorStr = MemorySemanticIndex.serializeVector(
                     MemorySemanticIndex.embed("${snap.title} $safeContent")
                 )
+
                 memoryDao.upsert(
                     MemoryRecordEntity(
                         id = snap.id,
                         category = snap.category,
-                        title = PrivacyGuard.redact(snap.title).trim().take(80).ifBlank { "Memory" },
+                        title = PrivacyGuard.redact(snap.title)
+                            .trim()
+                            .take(80)
+                            .ifBlank { "Memory" },
                         content = stored,
-                        createdAtMillis = existing?.createdAtMillis ?: snap.updatedAtMillis,
+                        createdAtMillis =
+                            existing?.createdAtMillis ?: snap.updatedAtMillis,
                         expiresAtMillis = snap.expiresAtMillis,
                         syncedToCloud = true,
                         importance = existing?.importance ?: 6,
@@ -479,25 +658,35 @@ class MemoryManager(
                         pinned = existing?.pinned ?: false
                     )
                 )
+
                 imported++
             }
         }
+
         return Result.success(imported)
     }
 
     suspend fun exportMemoriesJson(): String {
         val now = System.currentTimeMillis()
+
         val persisted = runCatching {
-            memoryDao.getActiveMemories(now, 500).map { decryptRecordIfNeeded(it) }
+            memoryDao.getActiveMemories(now, 500)
+                .map { decryptRecordIfNeeded(it) }
         }.getOrDefault(emptyList())
+
         val combined = (persisted + _ephemeralMemories.value)
             .distinctBy { it.id }
-            .sortedWith(compareByDescending<MemoryRecordEntity> { it.pinned }.thenByDescending { it.updatedAtMillis })
+            .sortedWith(
+                compareByDescending<MemoryRecordEntity> { it.pinned }
+                    .thenByDescending { it.updatedAtMillis }
+            )
 
         val arr = JSONArray()
+
         for (item in combined) {
             val safeTitle = PrivacyGuard.redact(item.title)
             val safeContent = PrivacyGuard.redact(item.content)
+
             arr.put(
                 JSONObject().apply {
                     put("id", item.id)
@@ -510,6 +699,7 @@ class MemoryManager(
                 }
             )
         }
+
         return JSONObject().apply {
             put("app", "ULTRA AI")
             put("exportedAtMillis", now)
@@ -530,18 +720,28 @@ class MemoryManager(
         val safeContent = PrivacyGuard.redact(content).take(2500)
 
         val currentList = _ephemeralMessages.value[sid].orEmpty()
+
         if (role == "user") {
-            val existingSession = _ephemeralSessions.value.firstOrNull { it.id == sid }
-            val title = existingSession?.title?.takeIf { it != "Active Session" && it != "Temporary Session" }
+            val existingSession =
+                _ephemeralSessions.value.firstOrNull { it.id == sid }
+
+            val title = existingSession?.title
+                ?.takeIf {
+                    it != "Active Session" && it != "Temporary Session"
+                }
                 ?: safeContent.trim().take(42).ifBlank { "Active Session" }
+
             val updatedSession = ConversationSessionEntity(
                 id = sid,
                 title = title,
                 createdAtMillis = existingSession?.createdAtMillis ?: now,
                 updatedAtMillis = now
             )
-            _ephemeralSessions.value = (listOf(updatedSession) + _ephemeralSessions.value.filterNot { it.id == sid })
-                .take(MAX_RAM_SESSIONS)
+
+            _ephemeralSessions.value =
+                (listOf(updatedSession) +
+                    _ephemeralSessions.value.filterNot { it.id == sid })
+                    .take(MAX_RAM_SESSIONS)
         }
 
         val entry = ConversationMessageEntity(
@@ -554,23 +754,38 @@ class MemoryManager(
             thoughtSummary = PrivacyGuard.redact(thoughtSummary).take(400),
             timestampMillis = now
         )
-        val updatedMessages = (currentList + entry).takeLast(MAX_SESSION_MESSAGES)
-        _ephemeralMessages.value = (_ephemeralMessages.value + (sid to updatedMessages))
-            .let { map ->
-                if (map.size <= MAX_RAM_SESSIONS) map
-                else map.entries.toList().takeLast(MAX_RAM_SESSIONS).associate { it.toPair() }
-            }
+
+        val updatedMessages =
+            (currentList + entry).takeLast(MAX_SESSION_MESSAGES)
+
+        _ephemeralMessages.value =
+            (_ephemeralMessages.value + (sid to updatedMessages))
+                .let { map ->
+                    if (map.size <= MAX_RAM_SESSIONS) {
+                        map
+                    } else {
+                        map.entries
+                            .toList()
+                            .takeLast(MAX_RAM_SESSIONS)
+                            .associate { it.toPair() }
+                    }
+                }
     }
 
-    suspend fun getRecentConversation(limit: Int = 14): List<ConversationMessageEntity> {
+    suspend fun getRecentConversation(
+        limit: Int = 14
+    ): List<ConversationMessageEntity> {
         val sid = _activeSessionId.value
-        return _ephemeralMessages.value[sid].orEmpty().takeLast(limit.coerceIn(1, MAX_SESSION_MESSAGES))
+        return _ephemeralMessages.value[sid]
+            .orEmpty()
+            .takeLast(limit.coerceIn(1, MAX_SESSION_MESSAGES))
     }
 
     suspend fun clearConversationHistory() {
         _ephemeralMessages.value = emptyMap()
         _ephemeralSessions.value = emptyList()
         _activeSessionId.value = "default"
+
         runCatching {
             legacyConversationDao.clearAll()
             legacyConversationDao.clearAllSessions()
@@ -585,7 +800,9 @@ class MemoryManager(
         verified: Boolean
     ) {
         val id = "log_${UUID.randomUUID().toString().replace("-", "").take(12)}"
-        val sanitized = PrivacyGuard.redact(summary).take(300).ifBlank { "Action executed" }
+        val sanitized =
+            PrivacyGuard.redact(summary).take(300).ifBlank { "Action executed" }
+
         val logEntry = AuditLogEntity(
             id = id,
             toolId = toolId,
@@ -594,25 +811,28 @@ class MemoryManager(
             summary = sanitized,
             verified = verified
         )
-        _ephemeralAuditLogs.value = (listOf(logEntry) + _ephemeralAuditLogs.value).take(MAX_AUDIT_LOGS)
+
+        _ephemeralAuditLogs.value =
+            (listOf(logEntry) + _ephemeralAuditLogs.value).take(MAX_AUDIT_LOGS)
     }
 
     suspend fun clearAuditLogs() {
         _ephemeralAuditLogs.value = emptyList()
-        runCatching { legacyAuditLogDao.clearAll() }
+        runCatching {
+            legacyAuditLogDao.clearAll()
+        }
     }
 
-    /**
-     * Clears ephemeral session chats, RAM-only notes, and runtime audit logs when the app closes.
-     * Opted-in encrypted Long-Term Memories remain safely stored locally in Room.
-     */
     fun clearTemporaryContext() {
         _ephemeralMessages.value = emptyMap()
         _ephemeralSessions.value = emptyList()
         _ephemeralMemories.value = emptyList()
         _ephemeralAuditLogs.value = emptyList()
         _activeSessionId.value = "default"
-        ioScope.launch { purgeLegacySessionTables() }
+
+        ioScope.launch {
+            purgeLegacySessionTables()
+        }
     }
 
     suspend fun saveAutomationRule(
@@ -624,6 +844,7 @@ class MemoryManager(
         enabled: Boolean = true
     ): AutomationRuleEntity {
         val id = "rule_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+
         val entity = AutomationRuleEntity(
             id = id,
             name = name.trim().take(100),
@@ -633,6 +854,7 @@ class MemoryManager(
             actionArgsJson = actionArgsJson.take(1000),
             enabled = enabled
         )
+
         automationRuleDao.upsert(entity)
         return entity
     }
@@ -646,11 +868,19 @@ class MemoryManager(
         automationRuleDao.deleteById(id)
     }
 
-    suspend fun getEnabledAutomationRules(): List<AutomationRuleEntity> = automationRuleDao.getEnabledRules()
+    suspend fun getEnabledAutomationRules(): List<AutomationRuleEntity> =
+        automationRuleDao.getEnabledRules()
 
-    private fun decryptRecordIfNeeded(record: MemoryRecordEntity): MemoryRecordEntity {
-        if (!record.encrypted && !record.content.startsWith("ENCv1:")) return record
-        return record.copy(content = MemoryCrypto.decrypt(record.content))
+    private fun decryptRecordIfNeeded(
+        record: MemoryRecordEntity
+    ): MemoryRecordEntity {
+        if (!record.encrypted && !record.content.startsWith("ENCv1:")) {
+            return record
+        }
+
+        return record.copy(
+            content = MemoryCrypto.decrypt(record.content)
+        )
     }
 
     companion object {

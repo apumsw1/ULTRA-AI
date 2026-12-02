@@ -63,21 +63,36 @@ jobs:
             exit 1
           fi
 
-          if grep -qE 'REPLACE_WITH_REAL_D1_DATABASE_ID|<your-d1-database-id>' wrangler.toml; then
-            echo "::error::wrangler.toml still has a placeholder D1 database_id. Run 'npx wrangler d1 create ultra_ai_db' and replace REPLACE_WITH_REAL_D1_DATABASE_ID before deploying."
+          if grep -qE 'REPLACE_WITH_REAL_D1_DATABASE_ID|<your-d1-database-id>|<your-kv-namespace-id>' wrangler.toml; then
+            echo "::error::wrangler.toml contains a placeholder D1 or KV ID."
+            exit 1
+          fi
+
+          if ! grep -q 'database_id = "5e266d3f-850d-4f1f-9033-e9281dd5b399"' wrangler.toml; then
+            echo "::error::wrangler.toml must bind existing ultra-loader-db (5e266d3f-850d-4f1f-9033-e9281dd5b399)."
+            exit 1
+          fi
+
+          if [ "$(grep -c '^binding = "DB"' wrangler.toml)" -ne 1 ]; then
+            echo "::error::wrangler.toml must declare exactly one DB binding."
+            exit 1
+          fi
+
+          if [ "$(grep -c '^binding = "ULTRA_KV"' wrangler.toml)" -ne 1 ]; then
+            echo "::error::wrangler.toml must declare exactly one ULTRA_KV binding."
             exit 1
           fi
 
           echo "ready=true" >> "$GITHUB_OUTPUT"
 
-      - name: Apply ULTRA AI D1 migrations
+      - name: Validate Worker bundle (dry-run)
         if: github.event_name != 'pull_request' && steps.cf_auth.outputs.ready == 'true'
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           wranglerVersion: "3"
-          command: d1 migrations apply ultra_ai_db --remote
+          command: deploy --dry-run
 
       - name: Deploy ultra-ai-voice via Wrangler
         if: github.event_name != 'pull_request' && steps.cf_auth.outputs.ready == 'true'

@@ -19,23 +19,17 @@ REQUIRE_FIREBASE_AUTH = "false"
 [ai]
 binding = "AI"
 
-# Cloudflare D1 SQLite database binding (Free Plan compatible)
-# Create the database and apply migrations once via:
-#   npx wrangler d1 create ultra_ai_db
-#   npx wrangler d1 migrations apply ultra_ai_db --remote
-# Then replace REPLACE_WITH_REAL_D1_DATABASE_ID with the UUID returned by Cloudflare.
+# Existing Cloudflare D1 SQLite database binding (Free Plan compatible)
+# Uses existing database ultra-loader-db without creating a new DB or running migrations.
 [[d1_databases]]
 binding = "DB"
-database_name = "ultra_ai_db"
-database_id = "REPLACE_WITH_REAL_D1_DATABASE_ID"
-migrations_dir = "migrations"
+database_name = "ultra-loader-db"
+database_id = "5e266d3f-850d-4f1f-9033-e9281dd5b399"
 
-# Optional Cloudflare KV namespace binding for per-IP rate limiting (Free Plan compatible)
-# Uncomment and set id after running:
-#   npx wrangler kv namespace create ULTRA_KV
-# [[kv_namespaces]]
-# binding = "ULTRA_KV"
-# id = "<your-kv-namespace-id>"
+# Cloudflare KV namespace binding for per-IP rate limiting (Free Plan compatible)
+[[kv_namespaces]]
+binding = "ULTRA_KV"
+id = "b0882d9581de4ae19cea30dd845ee767"
 
 # Required/optional encrypted provider secrets (never commit keys or tokens here):
 #   npx wrangler secret put ULTRA_AUTH_TOKEN

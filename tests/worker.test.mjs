@@ -1197,3 +1197,288 @@ test("POST /api/voice covers Gemini 200 OK, auto fallback, empty message 400, mi
     globalThis.fetch = realFetch;
   }
 });
+
+test("wrangler.toml binds existing ultra-loader-db safely and Worker preserves pre-existing D1 tables", async () => {
+  const wranglerRaw = fs.readFileSync(path.resolve(process.cwd(), "wrangler.toml"), "utf8");
+  assert.match(wranglerRaw, /^name\s*=\s*"ultra-ai-voice"/m);
+  assert.match(wranglerRaw, /\[ai\]\s*\nbinding\s*=\s*"AI"/);
+  assert.match(wranglerRaw, /\[\[d1_databases\]\]/);
+  assert.equal((wranglerRaw.match(/^binding\s*=\s*"DB"/gm) || []).length, 1);
+  assert.match(wranglerRaw, /database_name\s*=\s*"ultra-loader-db"/);
+  assert.match(wranglerRaw, /database_id\s*=\s*"5e266d3f-850d-4f1f-9033-e9281dd5b399"/);
+  assert.match(wranglerRaw, /\[\[kv_namespaces\]\]/);
+  assert.equal((wranglerRaw.match(/^binding\s*=\s*"ULTRA_KV"/gm) || []).length, 1);
+  assert.match(wranglerRaw, /id\s*=\s*"b0882d9581de4ae19cea30dd845ee767"/);
+  assert.ok(!wranglerRaw.includes("REPLACE_WITH_REAL_D1_DATABASE_ID"));
+  assert.ok(!wranglerRaw.includes("<your-kv-namespace-id>"));
+
+  const sqlite = new DatabaseSync(":memory:");
+  const realFetch = globalThis.fetch;
+  const fixture = await createTestRsaJwksFixture();
+  try {
+    // Seed existing Ultra Loader production tables that must remain untouched
+    sqlite.exec(`
+      CREATE TABLE activation_keys (key_code TEXT PRIMARY KEY, status TEXT NOT NULL);
+      INSERT INTO activation_keys (key_code, status) VALUES ('UL-KEEP-001', 'ACTIVE');
+    `);
+
+    const sqliteD1Adapter = {
+      prepare(sql) {
+        let bindings = [];
+        return {
+          bind(...args) {
+            bindings = args;
+            return this;
+          },
+          async first() {
+            return sqlite.prepare(sql).get(...bindings) || null;
+          },
+          async run() {
+            const info = sqlite.prepare(sql).run(...bindings);
+            return { meta: { changes: Number(info.changes || 0) } };
+          },
+          async all() {
+            const results = sqlite.prepare(sql).all(...bindings);
+            return { results };
+          }
+        };
+      }
+    };
+
+    globalThis.fetch = async (url) => {
+      if (String(url) === FIREBASE_JWKS_URL) return fixture.jwksResponse();
+      return new Response("Not found", { status: 404 });
+    };
+
+    const jwt = await fixture.signFirebaseJwt("uid-existing-db");
+    const env = makeBaseEnv({ DB: sqliteD1Adapter });
+
+    const saveRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token-123",
+          "X-Firebase-Auth": jwt,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          operation: "save",
+          id: "mem_sqlite_check",
+          title: "Language",
+          content: "Prefers Bengali and English"
+        })
+      }),
+      env
+    );
+    assert.equal(saveRes.status, 201);
+
+    const existingRow = sqlite.prepare("SELECT status FROM activation_keys WHERE key_code = 'UL-KEEP-001'").get();
+    assert.equal(existingRow.status, "ACTIVE");
+
+    const listRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/memory", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token-123",
+          "X-Firebase-Auth": jwt,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ operation: "list" })
+      }),
+      env
+    );
+    assert.equal(listRes.status, 200);
+    const listJson = await listRes.json();
+    assert.equal(listJson.memories.length, 1);
+    assert.equal(listJson.memories[0].id, "mem_sqlite_check");
+  } finally {
+    globalThis.fetch = realFetch;
+    sqlite.close();
+  }
+});
+
+test("GET /api/status?probe=true & /api/diagnostics perform real D1, KV write/read/delete, Gemini, OpenAI, and Workers AI checks (never fake-pass invalid keys)", async () => {
+  const realFetch = globalThis.fetch;
+  try {
+    const kvStore = new Map();
+    const deletedKeys = [];
+    const fakeKv = {
+      async get(k) {
+        return kvStore.has(k) ? kvStore.get(k) : null;
+      },
+      async put(k, v) {
+        kvStore.set(k, v);
+      },
+      async delete(k) {
+        deletedKeys.push(k);
+        kvStore.delete(k);
+      }
+    };
+    const sqlite = new DatabaseSync(":memory:");
+    const sqliteD1 = {
+      prepare(sql) {
+        let bindings = [];
+        return {
+          bind(...args) {
+            bindings = args;
+            return this;
+          },
+          async first() {
+            return sqlite.prepare(sql).get(...bindings) || null;
+          },
+          async run() {
+            const info = sqlite.prepare(sql).run(...bindings);
+            return { meta: { changes: Number(info.changes || 0) } };
+          },
+          async all() {
+            const results = sqlite.prepare(sql).all(...bindings);
+            return { results };
+          }
+        };
+      }
+    };
+
+    try {
+      // Case A: Gemini returns 401 (bad key), OpenAI succeeds, Workers AI fails, D1 + KV pass
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.includes("generativelanguage.googleapis.com")) {
+          return new Response(JSON.stringify({ error: { message: "API key not valid" } }), { status: 401 });
+        }
+        if (u.includes("api.openai.com/v1/responses")) {
+          return new Response(JSON.stringify({ output_text: "OK" }), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      };
+
+      const envPartial = makeBaseEnv({
+        DB: sqliteD1,
+        ULTRA_KV: fakeKv,
+        GEMINI_API_KEY: "bad-gem-key",
+        OPENAI_API_KEY: "valid-oai-key",
+        AI: {
+          run: async () => {
+            throw new Error("Workers AI edge unavailable");
+          }
+        }
+      });
+
+      const diagRes = await worker.fetch(
+        new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/status?probe=true", {
+          headers: {
+            Authorization: "Bearer test-secret-token-123",
+            "X-Ultra-Client": "android/3.1.0"
+          }
+        }),
+        envPartial
+      );
+      assert.equal(diagRes.status, 200);
+      const diagJson = await diagRes.json();
+      assert.equal(diagJson.probe.d1.ok, true);
+      assert.ok(diagJson.probe.d1.tablesReady >= 5);
+      assert.equal(diagJson.probe.kv.ok, true);
+      assert.equal(diagJson.probe.kv.readWriteVerified, true);
+      assert.equal(deletedKeys.length, 1);
+      assert.equal(kvStore.size, 0);
+      // Must NOT report Gemini as connected just because GEMINI_API_KEY is set!
+      assert.equal(diagJson.probe.providers.gemini.configured, true);
+      assert.equal(diagJson.probe.providers.gemini.ok, false);
+      assert.equal(diagJson.probe.providers.gemini.errorType, "auth");
+      // OpenAI succeeded via real API call
+      assert.equal(diagJson.probe.providers.openai.ok, true);
+      assert.equal(diagJson.probe.providers.openai.status, 200);
+      // Workers AI threw an error -> must report false
+      assert.equal(diagJson.probe.providers.workers_ai.ok, false);
+
+      // Case B: Gemini 404 model fallback recovers on gemini-3.5-flash-lite + OpenAI research HTTP error falls back to Workers AI
+      const seenGeminiModels = [];
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.includes("gemini-3.8-flash:generateContent")) {
+          seenGeminiModels.push("gemini-3.8-flash");
+          return new Response(JSON.stringify({ error: { message: "Model not found" } }), { status: 404 });
+        }
+        if (u.includes("gemini-3.5-flash-lite:generateContent")) {
+          seenGeminiModels.push("gemini-3.5-flash-lite");
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ reply: "Fallback model OK", thoughtSummary: "Recovered" }) }] } }]
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.includes("api.openai.com/v1/responses")) {
+          return new Response(JSON.stringify({ error: { message: "Quota exhausted" } }), { status: 429 });
+        }
+        if (u.includes("en.wikipedia.org")) {
+          return new Response(JSON.stringify({ query: { search: [] } }), { status: 200 });
+        }
+        if (u.includes("api.duckduckgo.com")) {
+          return new Response(JSON.stringify({ AbstractText: "", RelatedTopics: [] }), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      };
+
+      const fallbackEnv = makeBaseEnv({
+        DB: sqliteD1,
+        ULTRA_KV: fakeKv,
+        GEMINI_API_KEY: "valid-gem-key",
+        OPENAI_API_KEY: "quota-oai-key",
+        AI: {
+          run: async () => ({
+            response: JSON.stringify({
+              executiveSummary: "Workers AI recovered research synthesis",
+              detailedFindings: "OpenAI 429 bypassed cleanly",
+              contradictions: "",
+              limitations: "",
+              recommendations: ""
+            })
+          })
+        }
+      });
+
+      const voiceFallbackRes = await worker.fetch(
+        new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer test-secret-token-123",
+            "X-Ultra-Client": "android/3.1.0",
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({ provider: "gemini", message: "Test Gemini fallback" })
+        }),
+        fallbackEnv
+      );
+      assert.equal(voiceFallbackRes.status, 200);
+      const voiceFallbackJson = await voiceFallbackRes.json();
+      assert.equal(voiceFallbackJson.provider, "gemini:gemini-3.5-flash-lite");
+      assert.deepEqual(seenGeminiModels, ["gemini-3.8-flash", "gemini-3.5-flash-lite"]);
+
+      const researchFallbackRes = await worker.fetch(
+        new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/research", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer test-secret-token-123",
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({ query: "Cloudflare Workers", mode: "QUICK" })
+        }),
+        makeBaseEnv({
+          DB: sqliteD1,
+          OPENAI_API_KEY: "quota-oai-key",
+          AI: fallbackEnv.AI
+        })
+      );
+      assert.equal(researchFallbackRes.status, 200);
+      const researchJson = await researchFallbackRes.json();
+      assert.ok(researchJson.provider.startsWith("cloudflare-ai:"));
+      assert.equal(researchJson.executiveSummary, "Workers AI recovered research synthesis");
+    } finally {
+      sqlite.close();
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+

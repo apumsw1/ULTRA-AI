@@ -271,6 +271,12 @@ class LocalSettingsRepository(context: Context) {
         parseSettings(data)
     }
 
+    @androidx.annotation.VisibleForTesting
+    suspend fun resetDefaultsForTests() {
+        appContext.ultraDataStore.edit { it.clear() }
+        prefs.edit().clear().commit()
+    }
+
     suspend fun updateUserDisplayName(name: String) {
         val clean = name.trim().take(60)
         updateSettings { it.copy(userDisplayName = clean) }

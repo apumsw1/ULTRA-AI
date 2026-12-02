@@ -104,7 +104,7 @@ class D1CloudMemoryClient(
             put("encrypted", encrypted)
             put("ttlDays", ttlDays.coerceIn(0, 365))
         }
-        return postMemoryOperation(baseUrl, workerAuthToken, payload).map { Unit }
+        return postMemoryOperation(baseUrl, workerAuthToken, payload).map {}
     }
 
     suspend fun searchSnapshots(

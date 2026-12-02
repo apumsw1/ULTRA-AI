@@ -8,8 +8,10 @@ const WORKER_BASE_URL = "https://ultra-ai-voice.ultraloader.workers.dev/";
 const WORKER_VERSION = "3.2.0";
 const UPSTREAM_TIMEOUT_MS = 25000;
 const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
+const FALLBACK_GEMINI_CHAT_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_GEMINI_TRANSCRIBE_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-tts";
+const FALLBACK_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
 const ALLOWED_GEMINI_CHAT_MODELS = new Set([
   "gemini-3.8-flash",
   "gemini-3.5-flash-lite",
@@ -19,6 +21,18 @@ const ALLOWED_GEMINI_TTS_MODELS = new Set([
   "gemini-3.8-flash-tts",
   "gemini-3.8-flash-lite-tts"
 ]);
+
+function isValidGeminiChatModelId(model) {
+  if (typeof model !== "string") return false;
+  const trimmed = model.trim();
+  return /^gemini-[a-z0-9._-]+$/i.test(trimmed) && !/-tts$/i.test(trimmed);
+}
+
+function isValidGeminiTtsModelId(model) {
+  if (typeof model !== "string") return false;
+  const trimmed = model.trim();
+  return /^gemini-[a-z0-9._-]+-tts(?:-preview)?$/i.test(trimmed);
+}
 
 function resolveCorsHeaders(request, env) {
   const allowedRaw = typeof env?.ALLOWED_ORIGINS === "string" ? env.ALLOWED_ORIGINS.trim() : "";
@@ -798,12 +812,19 @@ async function callOpenAI(env, message, history, language, toolsJson, screenCont
 
 async function callGeminiRest(env, message, history, language, toolsJson, screenContext, requestedModel = "", extraContext = {}) {
   const candidateModel = typeof requestedModel === "string" ? requestedModel.trim() : "";
-  const envDefaultChat = typeof env.GEMINI_MODEL === "string" && ALLOWED_GEMINI_CHAT_MODELS.has(env.GEMINI_MODEL.trim())
+  const envDefaultChat = isValidGeminiChatModelId(env.GEMINI_MODEL)
     ? env.GEMINI_MODEL.trim()
     : DEFAULT_GEMINI_MODEL;
-  const model = ALLOWED_GEMINI_CHAT_MODELS.has(candidateModel)
+  const primaryModel = isValidGeminiChatModelId(candidateModel)
     ? candidateModel
     : envDefaultChat;
+  const fallbackModel = isValidGeminiChatModelId(env.GEMINI_FALLBACK_MODEL)
+    ? env.GEMINI_FALLBACK_MODEL.trim()
+    : FALLBACK_GEMINI_CHAT_MODEL;
+  const candidateModels = primaryModel === fallbackModel
+    ? [primaryModel]
+    : [primaryModel, fallbackModel];
+
   const dedupedHistory = deduplicateTrailingUserMessage(history, message);
   const contents = [
     ...dedupedHistory.map((h) => ({
@@ -812,34 +833,44 @@ async function callGeminiRest(env, message, history, language, toolsJson, screen
     })),
     { role: "user", parts: [{ text: message }] }
   ];
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
-  let response;
-  try {
-    response = await fetch(url, {
-      method: "POST",
-      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: buildSystemPrompt(language, toolsJson, screenContext, extraContext) }] },
-        contents,
-        generationConfig: {
-          responseMimeType: "application/json",
-          maxOutputTokens: 750
-        }
-      })
-    });
-  } catch (err) {
-    throw classifyUpstreamFailure("gemini", 504, err?.message, err);
+
+  let lastErr = null;
+  for (let i = 0; i < candidateModels.length; i++) {
+    const model = candidateModels[i];
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+    let response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: buildSystemPrompt(language, toolsJson, screenContext, extraContext) }] },
+          contents,
+          generationConfig: {
+            responseMimeType: "application/json",
+            maxOutputTokens: 750
+          }
+        })
+      });
+    } catch (err) {
+      throw classifyUpstreamFailure("gemini", 504, err?.message, err);
+    }
+    const data = await response.json().catch(() => ({}));
+    if (response.ok) {
+      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+      if (!text.trim()) {
+        throw new ProviderError("gemini", "Gemini returned an empty output", 502, "server", true);
+      }
+      return { provider: `gemini:${model}`, rawText: text.trim() };
+    }
+    lastErr = classifyUpstreamFailure("gemini", response.status, data?.error?.message || `Gemini HTTP ${response.status}`);
+    const canRetryModelNotFound = response.status === 404 && i < candidateModels.length - 1;
+    if (!canRetryModelNotFound) {
+      throw lastErr;
+    }
   }
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw classifyUpstreamFailure("gemini", response.status, data?.error?.message || `Gemini HTTP ${response.status}`);
-  }
-  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-  if (!text.trim()) {
-    throw new ProviderError("gemini", "Gemini returned an empty output", 502, "server", true);
-  }
-  return { provider: `gemini:${model}`, rawText: text.trim() };
+  throw lastErr || new ProviderError("gemini", "Gemini model unavailable", 422, "model", true);
 }
 
 function extractJsonObjectText(rawText) {
@@ -882,9 +913,36 @@ function parseModelOutput(rawText) {
   };
 }
 
+const initializedUltraD1 = new WeakSet();
+
+async function ensureUltraTables(db) {
+  if (!db || initializedUltraD1.has(db)) return;
+  const statements = [
+    "CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', tool_id TEXT DEFAULT '', payload_json TEXT DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_user_updated ON tasks(user_id, updated_at DESC)",
+    "CREATE TABLE IF NOT EXISTS audit_logs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, tool_id TEXT NOT NULL, risk_level TEXT NOT NULL DEFAULT 'LOW', status TEXT NOT NULL DEFAULT 'OK', summary TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_user_created ON audit_logs(user_id, created_at DESC)",
+    "CREATE TABLE IF NOT EXISTS memory_snapshots (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, category TEXT NOT NULL, title TEXT NOT NULL, content_redacted TEXT NOT NULL, expires_at INTEGER, updated_at INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_memory_user_updated ON memory_snapshots(user_id, updated_at DESC)",
+    "CREATE TABLE IF NOT EXISTS research_logs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, mode TEXT NOT NULL, query_topic TEXT NOT NULL, source_count INTEGER NOT NULL DEFAULT 0, provider TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_research_user_created ON research_logs(user_id, created_at DESC)",
+    "CREATE TABLE IF NOT EXISTS automation_rules (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', trigger_type TEXT NOT NULL DEFAULT 'MANUAL_WORKFLOW', action_tool TEXT NOT NULL DEFAULT 'open_app', action_args_json TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_automation_user_updated ON automation_rules(user_id, updated_at DESC)"
+  ];
+  for (const stmt of statements) {
+    try {
+      await db.prepare(stmt).run();
+    } catch (err) {
+      logStructured("warn", "d1_ensure_table_warning", { message: err?.message || "ddl warning" });
+    }
+  }
+  initializedUltraD1.add(db);
+}
+
 async function recordAuditSafe(env, entry) {
   if (!env.DB) return;
   try {
+    await ensureUltraTables(env.DB);
     await env.DB.prepare(
       "INSERT INTO audit_logs (id, user_id, tool_id, risk_level, status, summary, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
     )
@@ -1061,9 +1119,22 @@ async function synthesizeResearchReport(env, query, mode, language, citations) {
         })
       });
       const data = await res.json().catch(() => ({}));
-      const rawText = data?.output_text || "{}";
-      const parsed = JSON.parse(extractJsonObjectText(rawText));
-      return { provider: `openai:${model}`, ...parsed };
+      if (res.ok) {
+        let rawText = data?.output_text || "";
+        if (!rawText && Array.isArray(data?.output)) {
+          for (const item of data.output) {
+            for (const part of item.content || []) {
+              if (part.type === "output_text") rawText += part.text || "";
+            }
+          }
+        }
+        const parsed = JSON.parse(extractJsonObjectText(rawText || "{}"));
+        return { provider: `openai:${model}`, ...parsed };
+      }
+      logStructured("warn", "openai_research_http_error", {
+        status: res.status,
+        message: String(data?.error?.message || `OpenAI HTTP ${res.status}`).slice(0, 180)
+      });
     } catch (err) {
       logStructured("warn", "openai_research_failed", { message: err?.message || "unknown" });
     }
@@ -1098,6 +1169,288 @@ async function synthesizeResearchReport(env, query, mode, language, citations) {
     contradictions: "",
     limitations: "Configure GEMINI_API_KEY, OPENAI_API_KEY, or [ai] binding on the Worker for full narrative synthesis.",
     recommendations: "Review the cited primary sources below."
+  };
+}
+
+async function runLiveConnectivityProbe(env) {
+  const probeTimeoutMs = 8000;
+  const geminiModel = isValidGeminiChatModelId(env?.GEMINI_MODEL)
+    ? env.GEMINI_MODEL.trim()
+    : DEFAULT_GEMINI_MODEL;
+  const openaiModel = env?.OPENAI_MODEL || "gpt-4o-mini";
+  const workersModel = env?.CF_AI_MODEL || "@cf/meta/llama-3.1-8b-instruct";
+
+  const probeD1 = async () => {
+    const started = Date.now();
+    if (!env?.DB) {
+      return { configured: false, ok: false, latencyMs: 0, error: "D1 binding DB is not configured" };
+    }
+    try {
+      await ensureUltraTables(env.DB);
+      const ping = await env.DB.prepare("SELECT 1 AS ok").first();
+      const tablesRes = await env.DB.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('tasks', 'audit_logs', 'memory_snapshots', 'research_logs', 'automation_rules')"
+      ).all();
+      const tables = Array.isArray(tablesRes?.results) ? tablesRes.results.map((r) => r.name) : [];
+      const selectOk = ping === null || Number(ping?.ok ?? 1) === 1;
+      return {
+        configured: true,
+        ok: selectOk,
+        tablesReady: tables.length,
+        tables,
+        latencyMs: Date.now() - started,
+        error: selectOk ? null : "D1 SELECT 1 returned unexpected result"
+      };
+    } catch (err) {
+      return {
+        configured: true,
+        ok: false,
+        latencyMs: Date.now() - started,
+        error: String(redactLogValue(err?.message || "D1 query failed")).slice(0, 200)
+      };
+    }
+  };
+
+  const probeKv = async () => {
+    const started = Date.now();
+    if (!env?.ULTRA_KV) {
+      return { configured: false, ok: false, readWriteVerified: false, latencyMs: 0, error: "KV binding ULTRA_KV is not configured" };
+    }
+    const probeKey = `diag:${crypto.randomUUID()}`;
+    try {
+      await env.ULTRA_KV.put(probeKey, "ok", { expirationTtl: 60 });
+      const readBack = await env.ULTRA_KV.get(probeKey);
+      if (typeof env.ULTRA_KV.delete === "function") {
+        await env.ULTRA_KV.delete(probeKey).catch(() => {});
+      }
+      const verified = readBack === "ok";
+      return {
+        configured: true,
+        ok: verified,
+        readWriteVerified: verified,
+        latencyMs: Date.now() - started,
+        error: verified ? null : "KV read-back mismatch"
+      };
+    } catch (err) {
+      return {
+        configured: true,
+        ok: false,
+        readWriteVerified: false,
+        latencyMs: Date.now() - started,
+        error: String(redactLogValue(err?.message || "KV operation failed")).slice(0, 200)
+      };
+    }
+  };
+
+  const probeGemini = async () => {
+    const started = Date.now();
+    const apiKey = typeof env?.GEMINI_API_KEY === "string" ? env.GEMINI_API_KEY.trim() : "";
+    if (!apiKey) {
+      return { configured: false, ok: false, verified: false, model: geminiModel, latencyMs: 0, errorType: "configuration", error: "GEMINI_API_KEY secret is not configured" };
+    }
+    const candidates = geminiModel === FALLBACK_GEMINI_CHAT_MODEL
+      ? [geminiModel]
+      : [geminiModel, FALLBACK_GEMINI_CHAT_MODEL];
+    let lastStatus = 502;
+    let lastErr = "Gemini probe failed";
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i];
+      try {
+        const gUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidate)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const res = await fetch(gUrl, {
+          method: "POST",
+          signal: AbortSignal.timeout(probeTimeoutMs),
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: "Reply with OK" }] }],
+            generationConfig: { maxOutputTokens: 16 }
+          })
+        });
+        const data = await res.json().catch(() => ({}));
+        lastStatus = res.status;
+        if (res.ok) {
+          const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+          const ok = Boolean(String(text).trim());
+          return {
+            configured: true,
+            ok,
+            verified: ok,
+            status: res.status,
+            model: candidate,
+            latencyMs: Date.now() - started,
+            errorType: ok ? null : "empty_response",
+            error: ok ? null : "Gemini returned empty response"
+          };
+        }
+        lastErr = data?.error?.message || `Gemini HTTP ${res.status}`;
+        if (res.status !== 404 || i === candidates.length - 1) {
+          const classified = classifyUpstreamFailure("gemini", res.status, lastErr);
+          return {
+            configured: true,
+            ok: false,
+            verified: false,
+            status: res.status,
+            model: candidate,
+            latencyMs: Date.now() - started,
+            errorType: classified.errorType,
+            error: String(redactLogValue(classified.message)).slice(0, 220)
+          };
+        }
+      } catch (err) {
+        const classified = classifyUpstreamFailure("gemini", 504, err?.message, err);
+        return {
+          configured: true,
+          ok: false,
+          verified: false,
+          status: classified.httpStatus,
+          model: candidate,
+          latencyMs: Date.now() - started,
+          errorType: classified.errorType,
+          error: String(redactLogValue(classified.message)).slice(0, 220)
+        };
+      }
+    }
+    return {
+      configured: true,
+      ok: false,
+      verified: false,
+      status: lastStatus,
+      model: geminiModel,
+      latencyMs: Date.now() - started,
+      errorType: "model",
+      error: String(redactLogValue(lastErr)).slice(0, 220)
+    };
+  };
+
+  const probeOpenAI = async () => {
+    const started = Date.now();
+    const apiKey = typeof env?.OPENAI_API_KEY === "string" ? env.OPENAI_API_KEY.trim() : "";
+    if (!apiKey) {
+      return { configured: false, ok: false, verified: false, model: openaiModel, latencyMs: 0, errorType: "configuration", error: "OPENAI_API_KEY secret is not configured" };
+    }
+    try {
+      const res = await fetch("https://api.openai.com/v1/responses", {
+        method: "POST",
+        signal: AbortSignal.timeout(probeTimeoutMs),
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          model: openaiModel,
+          input: [{ role: "user", content: "Reply with OK" }],
+          max_output_tokens: 16,
+          store: false
+        })
+      });
+      const raw = await res.text();
+      let parsed = {};
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsed = {};
+      }
+      if (!res.ok) {
+        const classified = classifyUpstreamFailure("openai", res.status, parsed?.error?.message || `OpenAI HTTP ${res.status}`);
+        return {
+          configured: true,
+          ok: false,
+          verified: false,
+          status: res.status,
+          model: openaiModel,
+          latencyMs: Date.now() - started,
+          errorType: classified.errorType,
+          error: String(redactLogValue(classified.message)).slice(0, 220)
+        };
+      }
+      let text = parsed?.output_text || "";
+      if (!text && Array.isArray(parsed?.output)) {
+        for (const item of parsed.output) {
+          for (const part of item.content || []) {
+            if (part.type === "output_text") text += part.text || "";
+          }
+        }
+      }
+      const ok = Boolean(String(text).trim());
+      return {
+        configured: true,
+        ok,
+        verified: ok,
+        status: res.status,
+        model: openaiModel,
+        latencyMs: Date.now() - started,
+        errorType: ok ? null : "empty_response",
+        error: ok ? null : "OpenAI returned empty output"
+      };
+    } catch (err) {
+      const classified = classifyUpstreamFailure("openai", 504, err?.message, err);
+      return {
+        configured: true,
+        ok: false,
+        verified: false,
+        status: classified.httpStatus,
+        model: openaiModel,
+        latencyMs: Date.now() - started,
+        errorType: classified.errorType,
+        error: String(redactLogValue(classified.message)).slice(0, 220)
+      };
+    }
+  };
+
+  const probeWorkersAi = async () => {
+    const started = Date.now();
+    if (!env?.AI) {
+      return { configured: false, ok: false, verified: false, model: workersModel, latencyMs: 0, errorType: "configuration", error: "Workers AI binding AI is not configured" };
+    }
+    try {
+      const res = await env.AI.run(workersModel, {
+        messages: [{ role: "user", content: "Reply with OK" }],
+        max_tokens: 12,
+        temperature: 0.1
+      });
+      const text = typeof res?.response === "string" ? res.response : JSON.stringify(res || {});
+      const ok = Boolean(String(text).trim());
+      return {
+        configured: true,
+        ok,
+        verified: ok,
+        model: workersModel,
+        latencyMs: Date.now() - started,
+        errorType: ok ? null : "empty_response",
+        error: ok ? null : "Workers AI returned empty response"
+      };
+    } catch (err) {
+      const classified = classifyUpstreamFailure("cloudflare-ai", 502, err?.message, err);
+      return {
+        configured: true,
+        ok: false,
+        verified: false,
+        model: workersModel,
+        latencyMs: Date.now() - started,
+        errorType: classified.errorType,
+        error: String(redactLogValue(classified.message)).slice(0, 220)
+      };
+    }
+  };
+
+  const [d1, kv, gemini, openai, workers_ai] = await Promise.all([
+    probeD1(),
+    probeKv(),
+    probeGemini(),
+    probeOpenAI(),
+    probeWorkersAi()
+  ]);
+
+  return {
+    checkedAt: new Date().toISOString(),
+    overallOk: Boolean(gemini.ok || openai.ok || workers_ai.ok),
+    d1,
+    kv,
+    providers: {
+      gemini,
+      openai,
+      workers_ai
+    }
   };
 }
 
@@ -1164,7 +1517,7 @@ export default {
       return respond({ ok: false, errorType: "auth", error: firebaseCheck.error }, firebaseCheck.status || 401);
     }
 
-    if (pathname === "/api/status" && request.method === "GET") {
+    if ((pathname === "/api/status" || pathname === "/api/diagnostics") && (request.method === "GET" || request.method === "POST")) {
       const workersAiConfigured = Boolean(env?.AI);
       const geminiConfigured = Boolean(typeof env?.GEMINI_API_KEY === "string" && env.GEMINI_API_KEY.trim());
       const openaiConfigured = Boolean(typeof env?.OPENAI_API_KEY === "string" && env.OPENAI_API_KEY.trim());
@@ -1174,6 +1527,8 @@ export default {
         ...(workersAiConfigured ? ["workers_ai"] : [])
       ];
       const firebaseProjectConfigured = Boolean(typeof env?.FIREBASE_PROJECT_ID === "string" && env.FIREBASE_PROJECT_ID.trim());
+      const shouldProbe = pathname === "/api/diagnostics" || url.searchParams.get("probe") === "true";
+      const probe = shouldProbe ? await runLiveConnectivityProbe(env) : undefined;
       return respond({
         ok: true,
         status: "online",
@@ -1203,11 +1558,13 @@ export default {
           geminiConfigured,
           openaiConfigured
         },
+        ...(probe ? { probe } : {}),
         toolCount: Object.keys(TOOL_SCHEMAS).length,
         endpoints: [
           "/",
           "/health",
           "/api/status",
+          "/api/diagnostics",
           "/api/voice",
           "/api/tts",
           "/api/transcribe",
@@ -1666,6 +2023,7 @@ export default {
       }
 
       try {
+        await ensureUltraTables(env.DB);
         if (operation === "save") {
           const title = String(body.title || "").trim().slice(0, 80);
           const content = String(body.content || "").trim().slice(0, 1400);
@@ -1793,6 +2151,7 @@ export default {
       }
 
       try {
+        await ensureUltraTables(env.DB);
         if (operation === "add") {
           const name = String(body.name || "").trim().slice(0, 100);
           const actionTool = String(body.actionTool || "open_app").trim();
@@ -1864,6 +2223,7 @@ export default {
     if (pathname === "/api/tasks" && request.method === "GET") {
       if (!env.DB) return respond({ ok: false, error: "D1 database (DB) is not bound" }, 503);
       try {
+        await ensureUltraTables(env.DB);
         const userId = firebaseCheck.meta.uid || url.searchParams.get("userId") || "default";
         const rows = await env.DB.prepare(
           "SELECT id, user_id, title, status, tool_id, created_at, updated_at FROM tasks WHERE user_id = ?1 ORDER BY updated_at DESC LIMIT 50"
@@ -1888,6 +2248,7 @@ export default {
       const title = String(body.title || "").trim();
       if (!title) return respond({ ok: false, error: "Task title is required" }, 400);
       try {
+        await ensureUltraTables(env.DB);
         const now = Date.now();
         const id = crypto.randomUUID();
         await env.DB.prepare(
@@ -1926,6 +2287,7 @@ export default {
         return respond({ ok: false, error: "Invalid task status" }, 422);
       }
       try {
+        await ensureUltraTables(env.DB);
         const res = firebaseCheck.meta.uid
           ? await env.DB.prepare(
               "UPDATE tasks SET status = ?1, updated_at = ?2 WHERE id = ?3 AND user_id = ?4"
@@ -1946,6 +2308,7 @@ export default {
     if (pathname === "/api/audit" && request.method === "GET") {
       if (!env.DB) return respond({ ok: false, error: "D1 database (DB) is not bound" }, 503);
       try {
+        await ensureUltraTables(env.DB);
         const userId = firebaseCheck.meta.uid || url.searchParams.get("userId") || "device";
         const rows = await env.DB.prepare(
           "SELECT id, user_id, tool_id, risk_level, status, summary, created_at FROM audit_logs WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 50"
@@ -2107,55 +2470,65 @@ export default {
       if (tryGeminiTts) {
         try {
           const candidateTts = typeof env.GEMINI_TTS_MODEL === "string" ? env.GEMINI_TTS_MODEL.trim() : "";
-          const ttsModel = ALLOWED_GEMINI_TTS_MODELS.has(candidateTts) ? candidateTts : DEFAULT_GEMINI_TTS_MODEL;
+          const primaryTtsModel = isValidGeminiTtsModelId(candidateTts) ? candidateTts : DEFAULT_GEMINI_TTS_MODEL;
+          const ttsCandidates = primaryTtsModel === FALLBACK_GEMINI_TTS_MODEL
+            ? [primaryTtsModel]
+            : [primaryTtsModel, FALLBACK_GEMINI_TTS_MODEL];
           const voiceName = gender === "MALE" ? "Puck" : "Sulafat";
-          const gUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(ttsModel)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
-          const res = await fetch(gUrl, {
-            method: "POST",
-            signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              contents: [{
-                role: "user",
-                parts: [{
-                  text: `Read aloud in a warm, natural, human conversational voice matching the script/language (${languageHint}): ${text}`
-                }]
-              }],
-              generationConfig: {
-                responseModalities: ["AUDIO"],
-                speechConfig: {
-                  voiceConfig: {
-                    prebuiltVoiceConfig: { voiceName }
+
+          for (let i = 0; i < ttsCandidates.length; i++) {
+            const ttsModel = ttsCandidates[i];
+            const gUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(ttsModel)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+            const res = await fetch(gUrl, {
+              method: "POST",
+              signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                contents: [{
+                  role: "user",
+                  parts: [{
+                    text: `Read aloud in a warm, natural, human conversational voice matching the script/language (${languageHint}): ${text}`
+                  }]
+                }],
+                generationConfig: {
+                  responseModalities: ["AUDIO"],
+                  speechConfig: {
+                    voiceConfig: {
+                      prebuiltVoiceConfig: { voiceName }
+                    }
                   }
                 }
+              })
+            });
+            const data = await res.json().catch(() => ({}));
+            if (res.ok) {
+              const parts = data?.candidates?.[0]?.content?.parts || [];
+              const audioPart = parts.find((p) => p?.inlineData?.data);
+              if (audioPart?.inlineData?.data) {
+                const inspected = stripWavHeaderAndInspect(
+                  audioPart.inlineData.data,
+                  audioPart.inlineData.mimeType || "audio/pcm;rate=24000"
+                );
+                if (inspected) {
+                  return respond({
+                    ok: true,
+                    provider: `gemini:${ttsModel}`,
+                    mimeType: inspected.mimeType,
+                    encoding: inspected.encoding,
+                    channels: inspected.channels,
+                    sampleRate: inspected.sampleRate,
+                    audioBase64: inspected.audioBase64
+                  }, 200, rateHeaders);
+                }
               }
-            })
-          });
-          const data = await res.json().catch(() => ({}));
-          if (res.ok) {
-            const parts = data?.candidates?.[0]?.content?.parts || [];
-            const audioPart = parts.find((p) => p?.inlineData?.data);
-            if (audioPart?.inlineData?.data) {
-              const inspected = stripWavHeaderAndInspect(
-                audioPart.inlineData.data,
-                audioPart.inlineData.mimeType || "audio/pcm;rate=24000"
-              );
-              if (inspected) {
-                return respond({
-                  ok: true,
-                  provider: `gemini:${ttsModel}`,
-                  mimeType: inspected.mimeType,
-                  encoding: inspected.encoding,
-                  channels: inspected.channels,
-                  sampleRate: inspected.sampleRate,
-                  audioBase64: inspected.audioBase64
-                }, 200, rateHeaders);
-              }
+              lastTtsError = new ProviderError("gemini-tts", "Gemini TTS returned invalid or empty audio", 502, "server", true);
+              break;
             }
-            lastTtsError = new ProviderError("gemini-tts", "Gemini TTS returned invalid or empty audio", 502, "server", true);
-          } else {
             lastTtsError = classifyUpstreamFailure("gemini-tts", res.status, data?.error?.message || `Gemini TTS HTTP ${res.status}`);
-            logStructured("warn", "gemini_tts_http_error", { status: res.status, errorType: lastTtsError.errorType });
+            logStructured("warn", "gemini_tts_http_error", { status: res.status, model: ttsModel, errorType: lastTtsError.errorType });
+            if (res.status !== 404 || i === ttsCandidates.length - 1) {
+              break;
+            }
           }
         } catch (err) {
           lastTtsError = classifyUpstreamFailure("gemini-tts", 504, err?.message, err);
@@ -2242,6 +2615,7 @@ export default {
 
       if (env.DB) {
         try {
+          await ensureUltraTables(env.DB);
           await env.DB.prepare(
             "INSERT INTO research_logs (id, user_id, mode, query_topic, source_count, provider, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
           )

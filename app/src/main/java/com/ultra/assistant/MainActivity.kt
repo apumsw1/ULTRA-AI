@@ -57,6 +57,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
@@ -73,6 +74,8 @@ import com.ultra.assistant.data.AiOperatingMode
 import com.ultra.assistant.data.AiSpeedProfile
 import com.ultra.assistant.data.UltraSettings
 import com.ultra.assistant.firebase.configureAppCheck
+import com.ultra.assistant.firebase.onGoogleSignInClicked
+import com.ultra.assistant.firebase.signOut
 import com.ultra.assistant.permissions.PermissionManager
 import com.ultra.assistant.tools.PermissionRequirement
 import com.ultra.assistant.ui.AppStrings
@@ -246,6 +249,29 @@ fun UltraAuthenticatedShell(
     val awarenessSnapshot by viewModel.awarenessSnapshot.collectAsStateWithLifecycle()
     val securityAudit by viewModel.securityAudit.collectAsStateWithLifecycle()
     val feedbackStats by viewModel.feedbackStats.collectAsStateWithLifecycle()
+    val isGoogleSignedIn by viewModel.isGoogleSignedIn.collectAsStateWithLifecycle()
+    val signedInEmail by viewModel.signedInEmail.collectAsStateWithLifecycle()
+    val cloudMemoryStatus by viewModel.cloudMemoryStatus.collectAsStateWithLifecycle()
+    val cloudMemoryStatusMessage by viewModel.cloudMemoryStatusMessage.collectAsStateWithLifecycle()
+    val authScope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val handleGoogleSignIn: () -> Unit = {
+        onGoogleSignInClicked(
+            context = context,
+            credentialManager = credentialManager,
+            onAuthSuccess = { viewModel.onGoogleSignInResult(true) },
+            onAuthError = { err -> viewModel.onGoogleSignInResult(false, err) },
+            scope = authScope,
+            onAuthCancelled = { viewModel.onGoogleSignInResult(false, "Google Sign-In cancelled.") }
+        )
+    }
+    val handleGoogleSignOut: () -> Unit = {
+        signOut(
+            credentialManager = credentialManager,
+            scope = authScope,
+            onSignOutComplete = { viewModel.onGoogleSignedOut() }
+        )
+    }
     val uiCopy = remember(settings.appUiLanguage) { AppStrings.forLanguage(settings.appUiLanguage) }
     val phoneTabs = remember(uiCopy) { phonePrimaryTabs(uiCopy) }
     val tabletTabs = remember(uiCopy) { railPrimaryTabs(uiCopy) }
@@ -707,6 +733,9 @@ fun UltraAuthenticatedShell(
                                     memorySearchQuery = memorySearchQuery,
                                     awareness = awarenessSnapshot,
                                     securityAudit = securityAudit,
+                                    isGoogleSignedIn = isGoogleSignedIn,
+                                    cloudMemoryStatus = cloudMemoryStatus,
+                                    onSyncCloudMemoryNow = viewModel::syncCloudMemoryNow,
                                     onRunResearch = viewModel::runResearch,
                                     onDeleteResearchReport = viewModel::deleteResearchReport,
                                     onOpenUrl = viewModel::openBrowserUrl,
@@ -815,6 +844,15 @@ fun UltraAuthenticatedShell(
                                     onlineDiagnostic = onlineDiagnostic,
                                     workerHealthStatus = workerHealthStatus,
                                     workerHealthSnapshot = workerHealthSnapshot,
+                                    isGoogleSignedIn = isGoogleSignedIn,
+                                    signedInEmail = signedInEmail,
+                                    cloudMemoryStatus = cloudMemoryStatus,
+                                    cloudMemoryStatusMessage = cloudMemoryStatusMessage,
+                                    onGoogleSignIn = handleGoogleSignIn,
+                                    onGoogleSignOut = handleGoogleSignOut,
+                                    onUpdateCloudSyncConfig = viewModel::updateCloudSyncConfig,
+                                    onSyncCloudMemoryNow = viewModel::syncCloudMemoryNow,
+                                    onPullCloudMemoryNow = viewModel::pullCloudMemoriesNow,
                                     onUpdateUserDisplayName = viewModel::updateUserDisplayName,
                                     onSelectAppUiLanguage = viewModel::updateAppUiLanguage,
                                     onUpdatePersonality = viewModel::updatePersonalityConfig,

@@ -15,10 +15,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
@@ -51,6 +51,7 @@ import com.ultra.assistant.brain.AgentHealthStats
 import com.ultra.assistant.brain.AgentRole
 import com.ultra.assistant.brain.BrainTelemetryState
 import com.ultra.assistant.data.UltraSettings
+import com.ultra.assistant.memory.CloudMemorySyncStatus
 import com.ultra.assistant.memory.MemoryRecordEntity
 import com.ultra.assistant.research.ResearchMode
 import com.ultra.assistant.research.ResearchReport
@@ -77,6 +78,9 @@ fun IntelligenceScreen(
     memorySearchQuery: String,
     awareness: AwarenessSnapshot,
     securityAudit: SecurityAuditState,
+    isGoogleSignedIn: Boolean = false,
+    cloudMemoryStatus: CloudMemorySyncStatus = CloudMemorySyncStatus.DISABLED,
+    onSyncCloudMemoryNow: () -> Unit = {},
     onRunResearch: (String, ResearchMode) -> Unit,
     onDeleteResearchReport: (String) -> Unit,
     onOpenUrl: (String) -> Unit,
@@ -130,6 +134,9 @@ fun IntelligenceScreen(
                 settings = settings,
                 memories = memories,
                 searchQuery = memorySearchQuery,
+                isGoogleSignedIn = isGoogleSignedIn,
+                cloudMemoryStatus = cloudMemoryStatus,
+                onSyncCloudMemoryNow = onSyncCloudMemoryNow,
                 onSearchChange = onMemorySearchChange,
                 onSaveMemory = onSaveMemory,
                 onTogglePin = onTogglePinMemory,
@@ -140,6 +147,7 @@ fun IntelligenceScreen(
             3 -> AwarenessAndSecurityTab(
                 awareness = awareness,
                 securityAudit = securityAudit,
+                cloudMemoryStatus = cloudMemoryStatus,
                 onRunRetentionPurge = onRunRetentionPurge
             )
         }
@@ -451,7 +459,7 @@ private fun ResearchReportCard(
                                 Text(citation.snippet, style = MaterialTheme.typography.bodySmall, maxLines = 2)
                             }
                         }
-                        Icon(Icons.Default.OpenInNew, contentDescription = "Open source URL", tint = ArcCyan)
+                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Open source URL", tint = ArcCyan)
                     }
                 }
             }
@@ -466,6 +474,9 @@ private fun MemoryCenterTab(
     settings: UltraSettings,
     memories: List<MemoryRecordEntity>,
     searchQuery: String,
+    isGoogleSignedIn: Boolean,
+    cloudMemoryStatus: CloudMemorySyncStatus,
+    onSyncCloudMemoryNow: () -> Unit,
     onSearchChange: (String) -> Unit,
     onSaveMemory: (String, String, String, Boolean) -> Unit,
     onTogglePin: (String) -> Unit,
@@ -491,12 +502,25 @@ private fun MemoryCenterTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("Hybrid Memory Vault", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    StatusPill(
-                        label = if (settings.longTermMemoryEnabled) {
-                            if (settings.encryptLongTermMemory) "AES-GCM LOCAL" else "LOCAL ROOM"
-                        } else "RAM ONLY",
-                        color = if (settings.longTermMemoryEnabled) EmeraldVerified else AmberWarning
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        StatusPill(
+                            label = if (settings.longTermMemoryEnabled) {
+                                if (settings.encryptLongTermMemory) "AES-GCM LOCAL" else "LOCAL ROOM"
+                            } else "RAM ONLY",
+                            color = if (settings.longTermMemoryEnabled) EmeraldVerified else AmberWarning
+                        )
+                        if (settings.cloudSyncEnabled) {
+                            StatusPill(
+                                label = cloudMemoryStatus.label,
+                                color = when (cloudMemoryStatus) {
+                                    CloudMemorySyncStatus.ACTIVE -> EmeraldVerified
+                                    CloudMemorySyncStatus.ERROR -> CrimsonAlert
+                                    CloudMemorySyncStatus.SYNCING, CloudMemorySyncStatus.PENDING_VERIFY -> ArcCyan
+                                    else -> AmberWarning
+                                }
+                            )
+                        }
+                    }
                 }
                 OutlinedTextField(
                     value = searchQuery,
@@ -571,6 +595,18 @@ private fun MemoryCenterTab(
                     ) {
                         Text("Export JSON")
                     }
+                    if (settings.cloudSyncEnabled) {
+                        OutlinedButton(
+                            onClick = onSyncCloudMemoryNow,
+                            enabled = isGoogleSignedIn && cloudMemoryStatus != CloudMemorySyncStatus.SYNCING,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("memory_sync_cloud_button")
+                        ) {
+                            Text(if (cloudMemoryStatus == CloudMemorySyncStatus.SYNCING) "Syncing..." else "Sync D1")
+                        }
+                    }
                     OutlinedButton(
                         onClick = onClearAll,
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = CrimsonAlert),
@@ -602,9 +638,14 @@ private fun MemoryCenterTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
                             StatusPill(label = mem.category, color = ArcCyan)
                             if (mem.encrypted) StatusPill(label = "ENCRYPTED", color = EmeraldVerified)
+                            if (mem.syncedToCloud) StatusPill(label = "D1 SYNCED", color = EmeraldVerified)
                             if (mem.pinned) StatusPill(label = "PINNED", color = NeuralViolet)
                         }
                         Row {
@@ -632,6 +673,7 @@ private fun MemoryCenterTab(
 private fun AwarenessAndSecurityTab(
     awareness: AwarenessSnapshot,
     securityAudit: SecurityAuditState,
+    cloudMemoryStatus: CloudMemorySyncStatus,
     onRunRetentionPurge: () -> Unit
 ) {
     LazyColumn(
@@ -674,7 +716,18 @@ private fun AwarenessAndSecurityTab(
                 SecurityCheckRow("Strict HTTPS Worker Transport", securityAudit.workerEndpointSafe)
                 SecurityCheckRow("Bearer Auth Token Configured", securityAudit.bearerTokenConfigured)
                 SecurityCheckRow("Local AES-256-GCM Memory Encryption", securityAudit.localMemoryEncrypted)
-                SecurityCheckRow("Cloud Memory Sync Disabled", securityAudit.cloudSyncDisabled)
+                SecurityCheckRow(
+                    label = if (securityAudit.cloudSyncDisabled) {
+                        "Cloud Memory Sync Off (Local Only)"
+                    } else {
+                        "Cloud Memory Encrypted (AES-256-GCM)"
+                    },
+                    ok = securityAudit.cloudSyncDisabled || securityAudit.cloudMemoryEncrypted
+                )
+                SecurityCheckRow(
+                    label = "Cloud Sync State: ${cloudMemoryStatus.label}",
+                    ok = cloudMemoryStatus == CloudMemorySyncStatus.DISABLED || cloudMemoryStatus == CloudMemorySyncStatus.ACTIVE
+                )
                 SecurityCheckRow("PrivacyGuard Secret/OTP Blocker", securityAudit.privacyGuardActive)
                 SecurityCheckRow("High-Risk Action Confirmations", securityAudit.highRiskGateEnabled)
                 Text(

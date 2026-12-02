@@ -72,6 +72,8 @@ data class WorkerHealthSnapshot(
     val workersAiConnected: Boolean = false,
     val openaiConnected: Boolean = false,
     val d1DatabaseConnected: Boolean = false,
+    val kvConnected: Boolean = false,
+    val liveProbed: Boolean = false,
     val cloudMemoryReady: Boolean = false,
     val version: String = "",
     val statusMessage: String = ""
@@ -897,7 +899,7 @@ Instructions:
     suspend fun testWorkerHealth(baseUrl: String, authToken: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val healthUrl = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/health")
-            val statusUrl = UltraSettings.buildWorkerEndpointUrl(baseUrl, "/api/status")
+            val statusUrl = "${UltraSettings.buildWorkerEndpointUrl(baseUrl, "/api/status")}?probe=true"
 
             var version = "3.x"
             var statusText = "online"
@@ -905,6 +907,7 @@ Instructions:
             var aiReady = false
             var geminiReady = false
             var openAiReady = false
+            var kvReady = false
 
             val healthReq = Request.Builder().url(healthUrl).get().build()
             httpClient.newCall(healthReq).execute().use { response ->
@@ -925,6 +928,7 @@ Instructions:
                     aiReady = json.optBoolean("workersAiConfigured", json.optBoolean("aiConfigured", providers?.optBoolean("workersAi") ?: false))
                     geminiReady = json.optBoolean("geminiConfigured", providers?.optBoolean("gemini") ?: false)
                     openAiReady = json.optBoolean("openaiConfigured", providers?.optBoolean("openai") ?: false)
+                    kvReady = json.optBoolean("kvConfigured", false)
                     authReady = json.optBoolean("authConfigured", false)
                     version = json.optString("version", "").ifBlank { "3.x" }
                     statusText = json.optString("status", "online").ifBlank { "online" }
@@ -941,14 +945,13 @@ Instructions:
                     geminiConnected = geminiReady,
                     workersAiConnected = aiReady,
                     openaiConnected = openAiReady,
+                    kvConnected = kvReady,
                     version = version,
                     statusMessage = msg
                 )
                 throw err
             }
 
-            var d1Connected = false
-            var cloudMemoryReady = false
             val statusReqBuilder = Request.Builder().url(statusUrl).get()
             attachWorkerHeaders(statusReqBuilder, effectiveToken)
             httpClient.newCall(statusReqBuilder.build()).execute().use { authResponse ->
@@ -963,51 +966,30 @@ Instructions:
                         geminiConnected = geminiReady,
                         workersAiConnected = aiReady,
                         openaiConnected = openAiReady,
+                        kvConnected = kvReady,
                         version = version,
                         statusMessage = errMsg
                     )
                     throw IllegalStateException(errMsg)
                 }
-                val authJson = runCatching { JSONObject(authRaw) }.getOrNull()
-                val verified = authJson?.optBoolean("ok", true) ?: true
-                val bindings = authJson?.optJSONObject("bindings")
-                d1Connected = bindings?.optBoolean("d1Database", false) ?: false
-                cloudMemoryReady = bindings?.optBoolean("cloudMemoryReady", false) ?: false
-                if (!verified) {
-                    val errMsg = sanitizeOnlineError(authJson.optString("error", "Authentication verification failed"))
-                    _workerHealthSnapshot.value = WorkerHealthSnapshot(
-                        checked = true,
-                        workerConnected = true,
-                        authVerified = false,
-                        authConfiguredOnServer = authReady,
-                        geminiConnected = geminiReady,
-                        workersAiConnected = aiReady,
-                        openaiConnected = openAiReady,
-                        d1DatabaseConnected = d1Connected,
-                        cloudMemoryReady = cloudMemoryReady,
-                        version = version,
-                        statusMessage = errMsg
-                    )
-                    throw IllegalStateException(errMsg)
+                val parsedStatus = parseWorkerStatusSnapshot(
+                    rawBody = authRaw,
+                    fallbackVersion = version,
+                    fallbackStatusText = statusText,
+                    fallbackAuthConfigured = authReady,
+                    fallbackAi = aiReady,
+                    fallbackGemini = geminiReady,
+                    fallbackOpenAi = openAiReady,
+                    fallbackKv = kvReady
+                )
+                if (!parsedStatus.authVerified) {
+                    _workerHealthSnapshot.value = parsedStatus
+                    throw IllegalStateException(parsedStatus.statusMessage)
                 }
+                _workerHealthSnapshot.value = parsedStatus
+                _onlineDiagnostic.value = "Connected (Worker v${parsedStatus.version} • Auth Verified)"
+                return@runCatching parsedStatus.statusMessage
             }
-
-            val summary = "v$version, Status=$statusText, Auth=Verified, AI=$aiReady, Gemini=$geminiReady, OpenAI=$openAiReady, D1=$d1Connected"
-            _workerHealthSnapshot.value = WorkerHealthSnapshot(
-                checked = true,
-                workerConnected = true,
-                authVerified = true,
-                authConfiguredOnServer = authReady,
-                geminiConnected = geminiReady,
-                workersAiConnected = aiReady,
-                openaiConnected = openAiReady,
-                d1DatabaseConnected = d1Connected,
-                cloudMemoryReady = cloudMemoryReady,
-                version = version,
-                statusMessage = "Health OK • Auth Verified ($summary)"
-            )
-            _onlineDiagnostic.value = "Connected (Worker v$version • Auth Verified)"
-            return@runCatching "Health OK • Auth Verified ($summary)"
         }.onFailure { err ->
             val cleanErr = sanitizeOnlineError(err.message ?: "Health check failed")
             _onlineDiagnostic.value = cleanErr
@@ -1275,10 +1257,98 @@ $userMessage
             return clean.take(160).ifBlank { "Online connection error" }
         }
 
+        fun parseWorkerStatusSnapshot(
+            rawBody: String,
+            fallbackVersion: String = "3.x",
+            fallbackStatusText: String = "online",
+            fallbackAuthConfigured: Boolean = false,
+            fallbackAi: Boolean = false,
+            fallbackGemini: Boolean = false,
+            fallbackOpenAi: Boolean = false,
+            fallbackKv: Boolean = false
+        ): WorkerHealthSnapshot {
+            val authJson = runCatching { JSONObject(rawBody) }.getOrNull()
+            val version = authJson?.optString("version", "")?.ifBlank { fallbackVersion } ?: fallbackVersion
+            val statusText = authJson?.optString("status", "")?.ifBlank { fallbackStatusText } ?: fallbackStatusText
+            val verified = authJson?.optBoolean("ok", true) ?: true
+            val bindings = authJson?.optJSONObject("bindings")
+            val probe = authJson?.optJSONObject("probe")
+            val hasProbe = probe != null
+            val probeProviders = probe?.optJSONObject("providers")
+
+            val d1Connected = if (hasProbe) {
+                probe?.optJSONObject("d1")?.optBoolean("ok", false) ?: false
+            } else {
+                bindings?.optBoolean("d1Database", false) ?: false
+            }
+            val kvConnected = if (hasProbe) {
+                probe?.optJSONObject("kv")?.optBoolean("ok", false) ?: false
+            } else {
+                bindings?.optBoolean("kvRateLimit", fallbackKv) ?: fallbackKv
+            }
+            val geminiVerified = if (hasProbe) {
+                probeProviders?.optJSONObject("gemini")?.optBoolean("ok", false) ?: false
+            } else {
+                bindings?.optBoolean("geminiConfigured", fallbackGemini) ?: fallbackGemini
+            }
+            val openAiVerified = if (hasProbe) {
+                probeProviders?.optJSONObject("openai")?.optBoolean("ok", false) ?: false
+            } else {
+                bindings?.optBoolean("openaiConfigured", fallbackOpenAi) ?: fallbackOpenAi
+            }
+            val workersAiVerified = if (hasProbe) {
+                probeProviders?.optJSONObject("workers_ai")?.optBoolean("ok", false) ?: false
+            } else {
+                bindings?.optBoolean("workersAi", fallbackAi) ?: fallbackAi
+            }
+            val cloudMemoryReady = (bindings?.optBoolean("cloudMemoryReady", false) ?: false) && d1Connected
+
+            if (!verified) {
+                val errMsg = scrubSensitiveErrorText(
+                    authJson?.optString("error", "Authentication verification failed")
+                        ?: "Authentication verification failed"
+                )
+                return WorkerHealthSnapshot(
+                    checked = true,
+                    workerConnected = true,
+                    authVerified = false,
+                    authConfiguredOnServer = fallbackAuthConfigured,
+                    geminiConnected = geminiVerified,
+                    workersAiConnected = workersAiVerified,
+                    openaiConnected = openAiVerified,
+                    d1DatabaseConnected = d1Connected,
+                    kvConnected = kvConnected,
+                    liveProbed = hasProbe,
+                    cloudMemoryReady = cloudMemoryReady,
+                    version = version,
+                    statusMessage = errMsg
+                )
+            }
+
+            val probeTag = if (hasProbe) "Live Verified" else "Bindings"
+            val summary = "v$version, Status=$statusText, Auth=Verified, Mode=$probeTag, AI=$workersAiVerified, Gemini=$geminiVerified, OpenAI=$openAiVerified, D1=$d1Connected, KV=$kvConnected"
+            return WorkerHealthSnapshot(
+                checked = true,
+                workerConnected = true,
+                authVerified = true,
+                authConfiguredOnServer = fallbackAuthConfigured,
+                geminiConnected = geminiVerified,
+                workersAiConnected = workersAiVerified,
+                openaiConnected = openAiVerified,
+                d1DatabaseConnected = d1Connected,
+                kvConnected = kvConnected,
+                liveProbed = hasProbe,
+                cloudMemoryReady = cloudMemoryReady,
+                version = version,
+                statusMessage = "Health OK • Auth Verified ($summary)"
+            )
+        }
+
         fun parseWorkerHttpError(code: Int, rawBody: String): String {
             val jsonMsg = runCatching {
                 val obj = JSONObject(rawBody)
                 val err = obj.optString("error").trim()
+                val errType = obj.optString("errorType").trim()
                 val detail = obj.optString("provider_message").ifBlank { obj.optString("detail") }.trim()
                 val pCode = obj.optString("provider_code").trim()
                 when {
@@ -1286,8 +1356,10 @@ $userMessage
                     code == 403 -> "Authentication forbidden (HTTP 403): ${err.ifBlank { "access denied" }}"
                     code == 503 -> "Worker configuration error (HTTP 503): ${err.ifBlank { "missing server secret or binding" }}"
                     code == 504 -> "Gateway upstream timeout (HTTP 504): ${err.ifBlank { "try again" }}"
-                    pCode == "credit_balance_exhausted" || code == 429 ->
-                        "Cloudflare gateway quota exhausted (HTTP $code)"
+                    pCode == "credit_balance_exhausted" || (code == 429 && errType != "rate_limit") ->
+                        "AI provider quota exhausted (HTTP $code)${if (err.isNotBlank()) ": $err" else ""}"
+                    code == 429 && errType == "rate_limit" ->
+                        "Rate limit exceeded (HTTP 429): ${err.ifBlank { "please wait and retry" }}"
                     err.isNotBlank() && detail.isNotBlank() -> "$err: ${detail.take(90)}"
                     err.isNotBlank() -> "$err (HTTP $code)"
                     else -> "Gateway HTTP $code"
@@ -1296,7 +1368,7 @@ $userMessage
             val fallback = when (code) {
                 401 -> "Authentication failed (HTTP 401): invalid or missing ULTRA_AUTH_TOKEN"
                 403 -> "Authentication forbidden (HTTP 403): access denied"
-                429 -> "Cloudflare gateway quota exhausted (HTTP 429)"
+                429 -> "Rate limit or provider quota reached (HTTP 429)"
                 503 -> "Worker configuration error (HTTP 503)"
                 504 -> "Gateway upstream timeout (HTTP 504)"
                 else -> "Gateway HTTP $code"

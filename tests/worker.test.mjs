@@ -1481,4 +1481,159 @@ test("GET /api/status?probe=true & /api/diagnostics perform real D1, KV write/re
   }
 });
 
+test("Hybrid Free Brain: freeFirst routing, Modal DeepSeek OpenAI-compatible endpoint, normalized errors, cooldown skip & reset", async () => {
+  const realFetch = globalThis.fetch;
+  let modalCalls = 0;
+  let geminiCalls = 0;
+  try {
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u === "https://apumsw1--ep-deepseek-v4-1-flash-1017-server.us-west.modal.direct/v1/models") {
+        return new Response(
+          JSON.stringify({ data: [{ id: "deepseek-v4.1-flash" }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (u === "https://apumsw1--ep-deepseek-v4-1-flash-1017-server.us-west.modal.direct/v1/chat/completions") {
+        modalCalls += 1;
+        const body = JSON.parse(init.body);
+        assert.equal(body.model, "deepseek-v4.1-flash");
+        return new Response(
+          JSON.stringify({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  thoughtSummary: "Modal DeepSeek responded",
+                  reply: "Modal DeepSeek operational.",
+                  nextActionNeeded: false,
+                  toolCalls: []
+                })
+              }
+            }]
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (u.includes("generativelanguage.googleapis.com")) {
+        geminiCalls += 1;
+        return new Response(
+          JSON.stringify({ error: { message: "Quota exceeded for billing project" } }),
+          { status: 429, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const env = makeBaseEnv({
+      GEMINI_API_KEY: "gem-quota-key",
+      MODAL_API_URL: "https://apumsw1--ep-deepseek-v4-1-flash-1017-server.us-west.modal.direct",
+      MODAL_API_KEY: "secret-modal-token-do-not-leak",
+      AI: {
+        run: async () => ({
+          response: JSON.stringify({
+            thoughtSummary: "Workers AI free brain",
+            reply: "Workers AI handled it cleanly.",
+            nextActionNeeded: false,
+            toolCalls: []
+          })
+        })
+      }
+    });
+
+    // 1. Explicit Modal/DeepSeek invocation works & uses /v1/models + /v1/chat/completions
+    const modalRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token-123",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ provider: "modal", message: "Ping DeepSeek" })
+      }),
+      env
+    );
+    assert.equal(modalRes.status, 200);
+    const modalJson = await modalRes.json();
+    assert.equal(modalJson.usedProvider, "modal");
+    assert.equal(modalJson.reply, "Modal DeepSeek operational.");
+    assert.equal(modalCalls, 1);
+
+    // 2. freeFirst prefers Cloudflare Workers AI directly without calling Gemini
+    const freeFirstRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token-123",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ provider: "auto", freeFirst: true, message: "Free brain check" })
+      }),
+      env
+    );
+    assert.equal(freeFirstRes.status, 200);
+    const freeFirstJson = await freeFirstRes.json();
+    assert.equal(freeFirstJson.usedProvider, "workersai");
+    assert.equal(geminiCalls, 0);
+
+    // 3. Explicit Gemini quota exhaustion classifies QUOTA_EXHAUSTED and places Gemini into cooldown
+    const gemQuotaRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token-123",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ provider: "gemini", message: "Trigger quota" })
+      }),
+      env
+    );
+    assert.equal(gemQuotaRes.status, 429);
+    const gemQuotaJson = await gemQuotaRes.json();
+    assert.equal(gemQuotaJson.normalizedError, "QUOTA_EXHAUSTED");
+
+    // 4. Auto mode skips cooled-down Gemini and goes straight to Workers AI without calling Gemini again
+    const callsBeforeAuto = geminiCalls;
+    const autoSkipRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token-123",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ provider: "auto", message: "Route around cooldown" })
+      }),
+      env
+    );
+    assert.equal(autoSkipRes.status, 200);
+    const autoSkipJson = await autoSkipRes.json();
+    assert.equal(autoSkipJson.usedProvider, "workersai");
+    assert.equal(geminiCalls, callsBeforeAuto);
+
+    // 5. Status snapshot reports quota_exhausted + zero leaked keys; ?reset=true clears cooldown
+    const statusRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/status", {
+        headers: { Authorization: "Bearer test-secret-token-123" }
+      }),
+      env
+    );
+    const statusRaw = await statusRes.text();
+    const statusJson = JSON.parse(statusRaw);
+    assert.equal(statusJson.providerHealth.gemini.status, "quota_exhausted");
+    assert.equal(statusJson.providerHealth.modal.status, "available");
+    assert.ok(!statusRaw.includes("secret-modal-token-do-not-leak"));
+
+    const resetRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/status?reset=true", {
+        headers: { Authorization: "Bearer test-secret-token-123" }
+      }),
+      env
+    );
+    const resetJson = await resetRes.json();
+    assert.equal(resetJson.providerHealth.gemini.status, "configured");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+
 

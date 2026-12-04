@@ -29,16 +29,17 @@ class AgentManager(
     val awarenessEngine: AwarenessEngine = AwarenessEngine(context, networkMonitor),
     val securityManager: SecurityManager = SecurityManager(context, settingsRepository, memoryManager),
     val feedbackLearningManager: FeedbackLearningManager = FeedbackLearningManager(context),
-    val agentOrchestrator: AgentOrchestrator = AgentOrchestrator()
+    val agentOrchestrator: AgentOrchestrator = AgentOrchestrator(),
+    val modelRouter: ModelRouter = com.ultra.assistant.UltraRuntime.modelRouter(context),
+    val brainEngine: AIEngine = com.ultra.assistant.UltraRuntime.ultraBrainRouter(context)
 ) {
     private val appContext = context.applicationContext
     val toolRegistry = ToolRegistry(appContext, memoryManager, settingsRepository, researchEngine)
     private val taskExecutor = TaskExecutor(toolRegistry, memoryManager, settingsRepository)
     private val screenController = ScreenController(appContext)
-    val modelRouter = ModelRouter(settingsRepository, networkMonitor)
     private val intentEngine = IntentEngine()
     val contextManager = ContextManager(memoryManager)
-    private val reasoningEngine = ReasoningEngine(appContext, modelRouter, settingsRepository, networkMonitor, memoryManager)
+    private val reasoningEngine = ReasoningEngine(appContext, brainEngine, settingsRepository, networkMonitor, memoryManager)
     private val taskPlanner = TaskPlanner(toolRegistry)
     private val resultVerifier = ResultVerifier()
 
@@ -202,10 +203,15 @@ class AgentManager(
             val memories = contextManager.buildMemorySummary(queryHint = input)
             val effectiveOffline = reasoningEngine.isEffectiveOffline()
 
-            // Stream analytical ChatGPT-style conversation directly when online and not an action/research/voice/memory command
+            // Stream analytical ChatGPT-style conversation directly ONLY when pure Gemini streaming is active and not an action/tool request
             var streamedFailureError: String? = null
+            val useDirectStreaming = when (brainEngine) {
+                is UltraBrainRouter -> brainEngine.isDirectStreamingPreferred(settingsSnapshot, !effectiveOffline)
+                else -> !effectiveOffline
+            }
             if (intent.category == IntentCategory.CONVERSATION &&
                 !effectiveOffline &&
+                useDirectStreaming &&
                 !looksLikeActionRequest(input)
             ) {
                 _liveStatus.value = "✦ Thinking (${primaryAgent.displayName})..."
@@ -230,6 +236,7 @@ class AgentManager(
                             thoughtSummary = streamed.thoughtSummary
                         )
                         contextManager.lastTopic = input.take(80)
+                        agentOrchestrator.updateActiveBrainEngine(streamed.provider)
                         agentOrchestrator.updateThinkingSteps(ThinkingEngine.markVerified(pipelineSteps, true), "Optimal")
                         feedbackLearningManager.recordOutcome("conversation", primaryAgent, intent.category, true, "Streamed reply")
                         val report = AgentExecutionReport(
@@ -261,11 +268,12 @@ class AgentManager(
                 history = history,
                 memorySummary = memories,
                 toolCatalogJson = toolCatalogJson,
-                skipRemoteAi = streamedFailureError != null,
+                skipRemoteAi = if (brainEngine is UltraBrainRouter) false else streamedFailureError != null,
                 priorOnlineError = streamedFailureError,
                 personalityDirective = personalityDirective,
                 awarenessSummary = awareness.toCompactPromptSummary()
             )
+            agentOrchestrator.updateActiveBrainEngine(providerUsed)
             val accumulatedThoughts = mutableListOf<String>()
             if (initialDecision.thoughtSummary.isNotBlank()) {
                 accumulatedThoughts += initialDecision.thoughtSummary
@@ -489,7 +497,7 @@ class AgentManager(
         return try {
             _isStreaming.value = true
             var rawBuffer = ""
-            modelRouter.streamConversation(contextualPrompt, history, langLabel).collect { partial ->
+            brainEngine.streamConversation(contextualPrompt, history, langLabel).collect { partial ->
                 rawBuffer = partial
                 val parsed = extractThoughtAndReply(partial)
                 if (parsed.second.isNotBlank()) {
@@ -504,7 +512,9 @@ class AgentManager(
             if (visibleReply.isBlank()) {
                 StreamOutcome.Failed("Empty AI response")
             } else {
-                StreamOutcome.Success(StreamResult(modelRouter.lastStreamProviderFlow.value, visibleReply, thought))
+                val activeLabel = com.ultra.assistant.UltraRuntime.providerHealthManager()
+                    .activeEngine.value?.displayName ?: modelRouter.lastStreamProviderFlow.value
+                StreamOutcome.Success(StreamResult(activeLabel, visibleReply, thought))
             }
         } catch (e: CancellationException) {
             _isStreaming.value = false
@@ -551,6 +561,7 @@ class AgentManager(
             "bluetooth", "wifi", "wi-fi", "settings", "call ", "dial ", "sms", "message",
             "remind", "notification", "screen", "click", "tap", "scroll", "swipe", "type ", "lock",
             "search", "battery", "quick settings", "email", "gmail", "read aloud", "next song", "next page",
+            "note that", "remember", "memorize", "save my",
             "খোলো", "খুলে", "সার্চ", "কল", "ইমেইল", "স্ক্রল", "পড়", "পড়",
             "खोलो", "सर्च", "कॉल", "ईमेल", "स्क्रॉल", "पढ़"
         ).any { lower.contains(it) } || lower in setOf("next", "next one", "পরেরটা", "अगला")

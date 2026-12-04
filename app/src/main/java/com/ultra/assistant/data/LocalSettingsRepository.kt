@@ -103,10 +103,46 @@ data class UltraSettings(
     val requireSmsConfirmation: Boolean = true,
     val requireCallConfirmation: Boolean = true,
     val directSmsEnabled: Boolean = false,
-    val batteryConsciousListening: Boolean = true
+    val batteryConsciousListening: Boolean = true,
+    val localAiEnabled: Boolean = true,
+    val workersAiEnabled: Boolean = true,
+    val ollamaEnabled: Boolean = false,
+    val geminiEnabled: Boolean = true,
+    val openaiEnabled: Boolean = true,
+    val ruleFallbackEnabled: Boolean = true,
+    val autoFallbackEnabled: Boolean = true,
+    val enginePriorityOrder: List<String> = DEFAULT_ENGINE_PRIORITY,
+    val selectedLocalModelId: String = "llama-3.2-1b-q4km",
+    val localModelAutoUnloadMinutes: Int = 5,
+    val ollamaEndpoint: String = DEFAULT_OLLAMA_ENDPOINT,
+    val ollamaModel: String = "llama3.2:3b",
+    val ollamaAuthToken: String = "",
+    val workersAiModel: String = DEFAULT_WORKERS_AI_MODEL
 ) {
     companion object {
         const val DEFAULT_WORKER_ENDPOINT = "https://ultra-ai-voice.ultraloader.workers.dev/"
+        const val DEFAULT_OLLAMA_ENDPOINT = "http://localhost:11434/v1"
+        const val DEFAULT_MODAL_DEEPSEEK_ENDPOINT =
+            "https://apumsw1--ep-deepseek-v4-1-flash-1017-server.us-west.modal.direct/v1"
+        const val DEFAULT_MODAL_DEEPSEEK_MODEL = "deepseek-v4.1-flash"
+        const val DEFAULT_WORKERS_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct"
+        val DEFAULT_ENGINE_PRIORITY = listOf(
+            "LOCAL_AI",
+            "WORKERS_AI",
+            "OLLAMA",
+            "GEMINI",
+            "OPENAI",
+            "RULE_FALLBACK"
+        )
+        val CLOUD_FIRST_PRIORITY = listOf(
+            "WORKERS_AI",
+            "OLLAMA",
+            "GEMINI",
+            "OPENAI",
+            "LOCAL_AI",
+            "RULE_FALLBACK"
+        )
+        val LOCAL_FIRST_PRIORITY = DEFAULT_ENGINE_PRIORITY
         private const val LEGACY_WORKER_HOST = "ultra-ai-assistant.ultraloader.workers.dev"
 
         fun normalizeWorkerEndpoint(raw: String?): String {
@@ -153,6 +189,46 @@ data class UltraSettings(
             return if (isLegacyOrInsecure) DEFAULT_WORKER_ENDPOINT else "$clean/"
         }
 
+        fun normalizeOpenAiCompatibleEndpoint(raw: String?): String {
+            var clean = raw?.trim().orEmpty()
+                .substringBefore("?")
+                .substringBefore("#")
+                .trim()
+                .trimEnd('/')
+            if (clean.isBlank()) return DEFAULT_OLLAMA_ENDPOINT
+            val suffixes = listOf("/chat/completions", "/completions", "/models")
+            for (suffix in suffixes) {
+                if (clean.endsWith(suffix, ignoreCase = true)) {
+                    clean = clean.dropLast(suffix.length).trimEnd('/')
+                }
+            }
+            val parsed = runCatching { java.net.URI(clean) }.getOrNull() ?: return DEFAULT_OLLAMA_ENDPOINT
+            val scheme = parsed.scheme?.lowercase().orEmpty()
+            val host = parsed.host?.lowercase().orEmpty()
+            if (host.isBlank()) return DEFAULT_OLLAMA_ENDPOINT
+            val isPrivateOrLocal = host == "localhost" ||
+                host == "127.0.0.1" ||
+                host == "10.0.2.2" ||
+                host.endsWith(".local") ||
+                host.startsWith("192.168.") ||
+                host.startsWith("10.") ||
+                Regex("^172\\.(1[6-9]|2\\d|3[0-1])\\..*").matches(host)
+            if (scheme != "https" && !(scheme == "http" && isPrivateOrLocal)) {
+                return DEFAULT_OLLAMA_ENDPOINT
+            }
+            return if (clean.endsWith("/v1", ignoreCase = true)) clean else "$clean/v1"
+        }
+
+        fun normalizePriorityOrder(rawList: List<String>?): List<String> {
+            val valid = DEFAULT_ENGINE_PRIORITY.toSet()
+            val cleaned = rawList.orEmpty()
+                .map { it.trim().uppercase() }
+                .filter { it in valid }
+                .distinct()
+            val missing = DEFAULT_ENGINE_PRIORITY.filter { it !in cleaned }
+            return cleaned + missing
+        }
+
         fun buildWorkerEndpointUrl(baseUrl: String?, path: String): String {
             val cleanBase = normalizeWorkerEndpoint(baseUrl).trimEnd('/')
             val cleanPath = path.trim().trimStart('/').trimEnd('/')
@@ -167,6 +243,14 @@ data class UltraSettings(
                 clean = clean.substring(7).trim()
             }
             return if (clean.isEmpty() || clean == TOKEN_PLACEHOLDER) "" else clean
+        }
+
+        fun sanitizeOptionalApiToken(raw: String?): String {
+            var clean = raw?.trim().orEmpty()
+            while (clean.startsWith("Bearer ", ignoreCase = true)) {
+                clean = clean.substring(7).trim()
+            }
+            return clean.take(256)
         }
 
         fun isBuildTimeTokenConfigured(): Boolean =
@@ -253,6 +337,41 @@ class LocalSettingsRepository(context: Context) {
 
     fun workerEndpoint(): String = UltraSettings.normalizeWorkerEndpoint(prefs.getString("worker_endpoint", null))
 
+    fun localAiEnabled(): Boolean = prefs.getBoolean("local_ai_enabled", true)
+
+    fun workersAiEnabled(): Boolean = prefs.getBoolean("workers_ai_enabled", true)
+
+    fun ollamaEnabled(): Boolean = prefs.getBoolean("ollama_enabled", false)
+
+    fun geminiEnabled(): Boolean = prefs.getBoolean("gemini_enabled", true)
+
+    fun openaiEnabled(): Boolean = prefs.getBoolean("openai_enabled", true)
+
+    fun ruleFallbackEnabled(): Boolean = prefs.getBoolean("rule_fallback_enabled", true)
+
+    fun autoFallbackEnabled(): Boolean = prefs.getBoolean("auto_fallback_enabled", true)
+
+    fun enginePriorityOrder(): List<String> {
+        val raw = prefs.getString("engine_priority_order", null).orEmpty()
+        return UltraSettings.normalizePriorityOrder(raw.split(",").filter { it.isNotBlank() })
+    }
+
+    fun selectedLocalModelId(): String =
+        prefs.getString("selected_local_model_id", "llama-3.2-1b-q4km") ?: "llama-3.2-1b-q4km"
+
+    fun localModelAutoUnloadMinutes(): Int = prefs.getInt("local_model_auto_unload_min", 5).coerceIn(1, 60)
+
+    fun ollamaEndpoint(): String =
+        UltraSettings.normalizeOpenAiCompatibleEndpoint(prefs.getString("ollama_endpoint", null))
+
+    fun ollamaModel(): String = prefs.getString("ollama_model", "llama3.2:3b")?.trim().orEmpty().ifBlank { "llama3.2:3b" }
+
+    fun ollamaAuthToken(): String = UltraSettings.sanitizeOptionalApiToken(prefs.getString("ollama_auth_token", ""))
+
+    fun workersAiModel(): String =
+        prefs.getString("workers_ai_model", UltraSettings.DEFAULT_WORKERS_AI_MODEL)?.trim().orEmpty()
+            .ifBlank { UltraSettings.DEFAULT_WORKERS_AI_MODEL }
+
     fun voiceName(): String? = prefs.getString("voice_name", null)
 
     fun setVoiceSpeedSync(speed: Float) {
@@ -323,6 +442,28 @@ class LocalSettingsRepository(context: Context) {
             data[KEY_REQUIRE_CALL_CONFIRM] = next.requireCallConfirmation
             data[KEY_DIRECT_SMS] = next.directSmsEnabled
             data[KEY_BATTERY_CONSCIOUS] = next.batteryConsciousListening
+            val normalizedPriority = UltraSettings.normalizePriorityOrder(next.enginePriorityOrder)
+            val normalizedOllamaUrl = UltraSettings.normalizeOpenAiCompatibleEndpoint(next.ollamaEndpoint)
+            val cleanOllamaModel = next.ollamaModel.trim().ifBlank { "llama3.2:3b" }.take(120)
+            val cleanOllamaToken = UltraSettings.sanitizeOptionalApiToken(next.ollamaAuthToken)
+            val cleanWorkersModel = next.workersAiModel.trim().ifBlank { UltraSettings.DEFAULT_WORKERS_AI_MODEL }.take(120)
+            val cleanLocalModelId = next.selectedLocalModelId.trim().ifBlank { "llama-3.2-1b-q4km" }.take(80)
+            val unloadMins = next.localModelAutoUnloadMinutes.coerceIn(1, 60)
+
+            data[KEY_LOCAL_AI_ENABLED] = next.localAiEnabled
+            data[KEY_WORKERS_AI_ENABLED] = next.workersAiEnabled
+            data[KEY_OLLAMA_ENABLED] = next.ollamaEnabled
+            data[KEY_GEMINI_ENABLED] = next.geminiEnabled
+            data[KEY_OPENAI_ENABLED] = next.openaiEnabled
+            data[KEY_RULE_FALLBACK_ENABLED] = next.ruleFallbackEnabled
+            data[KEY_AUTO_FALLBACK_ENABLED] = next.autoFallbackEnabled
+            data[KEY_ENGINE_PRIORITY] = normalizedPriority.joinToString(",")
+            data[KEY_SELECTED_LOCAL_MODEL] = cleanLocalModelId
+            data[KEY_LOCAL_AUTO_UNLOAD_MIN] = unloadMins
+            data[KEY_OLLAMA_ENDPOINT] = normalizedOllamaUrl
+            data[KEY_OLLAMA_MODEL] = cleanOllamaModel
+            data[KEY_OLLAMA_AUTH_TOKEN] = cleanOllamaToken
+            data[KEY_WORKERS_AI_MODEL] = cleanWorkersModel
 
             prefs.edit()
                 .putString("user_display_name", cleanName)
@@ -348,6 +489,20 @@ class LocalSettingsRepository(context: Context) {
                 .putBoolean("encrypt_cloud_memory", next.encryptCloudMemory)
                 .putInt("memory_ttl_days", next.memoryTtlDays.coerceIn(1, 365))
                 .putBoolean("battery_conscious_listening", next.batteryConsciousListening)
+                .putBoolean("local_ai_enabled", next.localAiEnabled)
+                .putBoolean("workers_ai_enabled", next.workersAiEnabled)
+                .putBoolean("ollama_enabled", next.ollamaEnabled)
+                .putBoolean("gemini_enabled", next.geminiEnabled)
+                .putBoolean("openai_enabled", next.openaiEnabled)
+                .putBoolean("rule_fallback_enabled", next.ruleFallbackEnabled)
+                .putBoolean("auto_fallback_enabled", next.autoFallbackEnabled)
+                .putString("engine_priority_order", normalizedPriority.joinToString(","))
+                .putString("selected_local_model_id", cleanLocalModelId)
+                .putInt("local_model_auto_unload_min", unloadMins)
+                .putString("ollama_endpoint", normalizedOllamaUrl)
+                .putString("ollama_model", cleanOllamaModel)
+                .putString("ollama_auth_token", cleanOllamaToken)
+                .putString("workers_ai_model", cleanWorkersModel)
                 .apply()
         }
     }
@@ -366,6 +521,7 @@ class LocalSettingsRepository(context: Context) {
             ?: ChatBackgroundStyle.NEURAL_COSMOS
         val theme = enumValues<UltraThemeStyle>().firstOrNull { it.name == data[KEY_THEME_STYLE] }
             ?: UltraThemeStyle.CYBER_CYAN
+        val storedPriority = data[KEY_ENGINE_PRIORITY]?.split(",")?.filter { it.isNotBlank() }
         return UltraSettings(
             userDisplayName = (data[KEY_USER_DISPLAY_NAME] ?: userDisplayName()).trim().take(60),
             assistantName = (data[KEY_ASSISTANT_NAME] ?: assistantName()).trim().take(30).ifBlank { "ULTRA AI" },
@@ -400,7 +556,21 @@ class LocalSettingsRepository(context: Context) {
             requireSmsConfirmation = data[KEY_REQUIRE_SMS_CONFIRM] ?: true,
             requireCallConfirmation = data[KEY_REQUIRE_CALL_CONFIRM] ?: true,
             directSmsEnabled = data[KEY_DIRECT_SMS] ?: false,
-            batteryConsciousListening = data[KEY_BATTERY_CONSCIOUS] ?: true
+            batteryConsciousListening = data[KEY_BATTERY_CONSCIOUS] ?: true,
+            localAiEnabled = data[KEY_LOCAL_AI_ENABLED] ?: localAiEnabled(),
+            workersAiEnabled = data[KEY_WORKERS_AI_ENABLED] ?: workersAiEnabled(),
+            ollamaEnabled = data[KEY_OLLAMA_ENABLED] ?: ollamaEnabled(),
+            geminiEnabled = data[KEY_GEMINI_ENABLED] ?: geminiEnabled(),
+            openaiEnabled = data[KEY_OPENAI_ENABLED] ?: openaiEnabled(),
+            ruleFallbackEnabled = data[KEY_RULE_FALLBACK_ENABLED] ?: ruleFallbackEnabled(),
+            autoFallbackEnabled = data[KEY_AUTO_FALLBACK_ENABLED] ?: autoFallbackEnabled(),
+            enginePriorityOrder = UltraSettings.normalizePriorityOrder(storedPriority ?: enginePriorityOrder()),
+            selectedLocalModelId = (data[KEY_SELECTED_LOCAL_MODEL] ?: selectedLocalModelId()).ifBlank { "llama-3.2-1b-q4km" },
+            localModelAutoUnloadMinutes = (data[KEY_LOCAL_AUTO_UNLOAD_MIN] ?: localModelAutoUnloadMinutes()).coerceIn(1, 60),
+            ollamaEndpoint = UltraSettings.normalizeOpenAiCompatibleEndpoint(data[KEY_OLLAMA_ENDPOINT] ?: ollamaEndpoint()),
+            ollamaModel = (data[KEY_OLLAMA_MODEL] ?: ollamaModel()).ifBlank { "llama3.2:3b" },
+            ollamaAuthToken = UltraSettings.sanitizeOptionalApiToken(data[KEY_OLLAMA_AUTH_TOKEN] ?: ollamaAuthToken()),
+            workersAiModel = (data[KEY_WORKERS_AI_MODEL] ?: workersAiModel()).ifBlank { UltraSettings.DEFAULT_WORKERS_AI_MODEL }
         )
     }
 
@@ -439,5 +609,19 @@ class LocalSettingsRepository(context: Context) {
         val KEY_REQUIRE_CALL_CONFIRM = booleanPreferencesKey("require_call_confirmation")
         val KEY_DIRECT_SMS = booleanPreferencesKey("direct_sms_enabled")
         val KEY_BATTERY_CONSCIOUS = booleanPreferencesKey("battery_conscious_listening")
+        val KEY_LOCAL_AI_ENABLED = booleanPreferencesKey("local_ai_enabled")
+        val KEY_WORKERS_AI_ENABLED = booleanPreferencesKey("workers_ai_enabled")
+        val KEY_OLLAMA_ENABLED = booleanPreferencesKey("ollama_enabled")
+        val KEY_GEMINI_ENABLED = booleanPreferencesKey("gemini_enabled")
+        val KEY_OPENAI_ENABLED = booleanPreferencesKey("openai_enabled")
+        val KEY_RULE_FALLBACK_ENABLED = booleanPreferencesKey("rule_fallback_enabled")
+        val KEY_AUTO_FALLBACK_ENABLED = booleanPreferencesKey("auto_fallback_enabled")
+        val KEY_ENGINE_PRIORITY = stringPreferencesKey("engine_priority_order")
+        val KEY_SELECTED_LOCAL_MODEL = stringPreferencesKey("selected_local_model_id")
+        val KEY_LOCAL_AUTO_UNLOAD_MIN = intPreferencesKey("local_model_auto_unload_min")
+        val KEY_OLLAMA_ENDPOINT = stringPreferencesKey("ollama_endpoint")
+        val KEY_OLLAMA_MODEL = stringPreferencesKey("ollama_model")
+        val KEY_OLLAMA_AUTH_TOKEN = stringPreferencesKey("ollama_auth_token")
+        val KEY_WORKERS_AI_MODEL = stringPreferencesKey("workers_ai_model")
     }
 }

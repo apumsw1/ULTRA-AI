@@ -3,4 +3,6 @@
     <string name="device_admin_description">ULTRA AI Device Administrator access is optional, limited to explicit lock commands, and can be revoked in Android Settings.</string>
     <string name="accessibility_service_description">Allows ULTRA AI to inspect on-screen UI elements and perform user-authorized clicks, typing, scrolling, and navigation actions when explicitly enabled.</string>
     <string name="notification_listener_label">ULTRA AI Notification Reader</string>
+    <string name="free_brain_title">Hybrid Free Brain Hub</string>
+    <string name="free_brain_subtitle">Multi-engine routing: Local GGUF, Workers AI, Ollama &amp; Modal DeepSeek</string>
 </resources>

@@ -49,10 +49,41 @@ class ReasoningEngine(
             }
         }
 
-        // Offline Mode routing (including deterministic offline compound helper!)
+        // Offline Mode routing (utilities + deterministic offline compound helper first, then Local GGUF AI via UltraBrainRouter if available)
         if (isEffectiveOffline()) {
             val offlineCompound = if (isCompound) buildOfflineCompoundDecision(userInput) else null
-            return offlineEngine.respond(userInput, intent, offlineCompound)
+            if (offlineCompound != null) {
+                return offlineEngine.respond(userInput, intent, offlineCompound)
+            }
+            val offlineOutcome = offlineEngine.respond(userInput, intent, null)
+            val isDeterministicUtility = offlineOutcome.first.contains("Calculator") ||
+                offlineOutcome.first.contains("Converter") ||
+                offlineOutcome.first.contains("Clock") ||
+                offlineOutcome.first.contains("Calendar") ||
+                offlineOutcome.first.contains("Telemetry") ||
+                offlineOutcome.first.contains("Profile") ||
+                offlineOutcome.first.contains("Memory") ||
+                offlineOutcome.first.contains("Research Gate") ||
+                offlineOutcome.second.plannedTools.isNotEmpty()
+            if (isDeterministicUtility) {
+                return offlineOutcome
+            }
+            if (aiEngine is UltraBrainRouter) {
+                val localResult = aiEngine.reasonAndPlanWithContext(
+                    userMessage = userInput,
+                    history = history,
+                    memoryContext = memorySummary,
+                    toolCatalogJson = toolCatalogJson,
+                    screenContext = "Offline",
+                    languageLabel = settings.language,
+                    personalityDirective = personalityDirective,
+                    awarenessContext = awarenessSummary,
+                    intent = intent,
+                    isCompound = isCompound
+                )
+                return localResult.getOrElse { offlineOutcome }
+            }
+            return offlineOutcome
         }
 
         // If streaming online AI already failed for this exact turn, fail over directly without waiting another 25-45s
@@ -67,8 +98,8 @@ class ReasoningEngine(
             "Accessibility Service disabled"
         }
 
-        val aiResult = if (aiEngine is ModelRouter) {
-            aiEngine.reasonAndPlanWithContext(
+        val aiResult = when (aiEngine) {
+            is UltraBrainRouter -> aiEngine.reasonAndPlanWithContext(
                 userMessage = userInput,
                 history = history,
                 memoryContext = memorySummary,
@@ -76,10 +107,21 @@ class ReasoningEngine(
                 screenContext = screenContext,
                 languageLabel = settings.language,
                 personalityDirective = personalityDirective,
-                awarenessContext = awarenessSummary
+                awarenessContext = awarenessSummary,
+                intent = intent,
+                isCompound = isCompound
             )
-        } else {
-            aiEngine.reasonAndPlan(
+            is ModelRouter -> aiEngine.reasonAndPlanWithContext(
+                userMessage = userInput,
+                history = history,
+                memoryContext = memorySummary,
+                toolCatalogJson = toolCatalogJson,
+                screenContext = screenContext,
+                languageLabel = settings.language,
+                personalityDirective = personalityDirective,
+                awarenessContext = awarenessContextFrom(awarenessSummary)
+            )
+            else -> aiEngine.reasonAndPlan(
                 userMessage = userInput,
                 history = history,
                 memoryContext = memorySummary,
@@ -95,6 +137,8 @@ class ReasoningEngine(
         }
     }
 
+    private fun awarenessContextFrom(summary: String): String = summary
+
     private suspend fun buildOnlineFailureDecision(
         userInput: String,
         intent: IntentAnalysis,
@@ -109,9 +153,9 @@ class ReasoningEngine(
         val offlineFallback = offlineEngine.respond(userInput, intent, null)
         if (operatingMode == AiOperatingMode.ONLINE) {
             val errReply = when (intent.detectedLanguage) {
-                "bn" -> "অনলাইন AI-এর সাথে সংযোগ করা যায়নি ($errDetail)। ইন্টারনেট বা Settings > AI Gateway পরীক্ষা করুন।"
+                "bn" -> "অনলাইন AI-এর সাথে সংযোগ করা যায়নি ($errDetail)। ইন্টারনেট বা Settings > ULTRA Free Brain পরীক্ষা করুন।"
                 "hi" -> "ऑनलाइन AI से जुड़ने में समस्या हुई ($errDetail)।"
-                else -> "Online AI could not be reached ($errDetail). Check internet or Settings > AI Gateway."
+                else -> "Online AI could not be reached ($errDetail). Check internet or Settings > ULTRA Free Brain."
             }
             return "Online Error • $errDetail" to ReasoningDecision(
                 thoughtSummary = "Online AI failed: $errDetail",
@@ -131,9 +175,9 @@ class ReasoningEngine(
             offlineFallback.second.directReply
         } else {
             when (intent.detectedLanguage) {
-                "bn" -> "অনলাইন AI সাময়িকভাবে সাড়া দেয়নি ($errDetail)। Settings > AI Provider থেকে Cloudflare Worker অথবা ইন্টারনেট পরীক্ষা করুন।"
-                "hi" -> "ऑनलाइन AI अभी उपलब्ध नहीं है ($errDetail)। Settings > AI Gateway या इंटरनेट जांचें।"
-                else -> "Online AI could not respond right now ($errDetail). Check Settings > AI Gateway or your connection."
+                "bn" -> "AI ইঞ্জিন সাময়িকভাবে সাড়া দেয়নি ($errDetail)। Settings > ULTRA Free Brain থেকে ইঞ্জিন অবস্থা পরীক্ষা করুন।"
+                "hi" -> "AI इंजन अभी उपलब्ध नहीं है ($errDetail)। Settings > ULTRA Free Brain जांचें।"
+                else -> "AI engines could not respond right now ($errDetail). Check Settings > ULTRA Free Brain or your connection."
             }
         }
         return "Auto • Fallback ($errDetail)" to ReasoningDecision(
@@ -153,17 +197,22 @@ class ReasoningEngine(
         if (isEffectiveOffline()) {
             return Result.success("Offline • In-App Step" to buildOfflineFollowUp(goal, completedSteps, screenContext))
         }
-        val router = aiEngine as? ModelRouter
-        return if (router != null) {
-            router.planNextInAppStep(
+        return when (aiEngine) {
+            is UltraBrainRouter -> aiEngine.planNextInAppStep(
                 goal = goal,
                 completedSteps = completedSteps,
                 screenContext = screenContext,
                 toolCatalogJson = toolCatalogJson,
                 languageLabel = settings.language
             )
-        } else {
-            aiEngine.reasonAndPlan(
+            is ModelRouter -> aiEngine.planNextInAppStep(
+                goal = goal,
+                completedSteps = completedSteps,
+                screenContext = screenContext,
+                toolCatalogJson = toolCatalogJson,
+                languageLabel = settings.language
+            )
+            else -> aiEngine.reasonAndPlan(
                 userMessage = "Continue goal: $goal\nCompleted: ${completedSteps.joinToString("; ")}",
                 history = emptyList(),
                 memoryContext = "",

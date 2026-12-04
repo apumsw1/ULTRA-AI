@@ -76,21 +76,21 @@ data class WorkerHealthSnapshot(
     val liveProbed: Boolean = false,
     val cloudMemoryReady: Boolean = false,
     val version: String = "",
-    val statusMessage: String = ""
+    val statusMessage: String = "",
+    val modalConnected: Boolean = false
 )
 
 class ModelRouter(
     private val settingsRepository: LocalSettingsRepository,
-    private val networkMonitor: NetworkMonitor? = null
-) : AIEngine {
-
+    private val networkMonitor: NetworkMonitor? = null,
     // Zero HTTP disk cache to minimize storage usage and preserve strict session privacy.
-    private val httpClient = OkHttpClient.Builder()
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .cache(null)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(40, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .build()
+) : AIEngine {
 
     private val _onlineDiagnostic = MutableStateFlow("")
     val onlineDiagnosticFlow: StateFlow<String> = _onlineDiagnostic.asStateFlow()
@@ -710,6 +710,205 @@ Instructions:
         }
     }
 
+    suspend fun callFirebaseGeminiTyped(
+        configuredModel: String,
+        timeoutMs: Long,
+        prompt: String
+    ): Pair<String, ReasoningDecision> {
+        val firebaseReady = runCatching { FirebaseApp.getInstance() }.isSuccess
+        if (!firebaseReady || firebaseAiRejectedForSession) {
+            throw BrainEngineException(
+                BrainEngineId.GEMINI,
+                BrainErrorType.PROVIDER_DISABLED,
+                message = if (firebaseAiRejectedForSession) "Firebase Gemini rejected for this session" else "Firebase AI not initialized"
+            )
+        }
+        val model = when (configuredModel) {
+            "gemini-3.5-flash-lite" -> liteGeminiPlanner
+            "gemini-4-argon" -> argonGeminiPlanner
+            else -> defaultGeminiPlanner
+        }
+        return try {
+            val response = withTimeout(timeoutMs) {
+                model.generateContent(prompt)
+            }
+            val rawJson = response.text ?: throw BrainEngineException(
+                BrainEngineId.GEMINI,
+                BrainErrorType.INVALID_RESPONSE,
+                message = "Gemini returned an empty response."
+            )
+            val decision = parseDecisionJson(rawJson)
+            val label = "Online • $configuredModel"
+            _lastUsedProvider.value = "Gemini ($configuredModel)"
+            _onlineDiagnostic.value = "Connected ($label)"
+            label to decision
+        } catch (e: TimeoutCancellationException) {
+            val msg = "Gemini timed out after ${timeoutMs / 1000}s"
+            _onlineDiagnostic.value = msg
+            throw BrainEngineException(BrainEngineId.GEMINI, BrainErrorType.TIMEOUT, message = msg, cause = e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (be: BrainEngineException) {
+            throw be
+        } catch (e: Throwable) {
+            if (isAuthOrAppCheckError(e)) {
+                firebaseAiRejectedForSession = true
+            }
+            val classified = BrainErrorClassifier.classifyThrowable(BrainEngineId.GEMINI, e)
+            _onlineDiagnostic.value = classified.message
+            throw classified
+        }
+    }
+
+    suspend fun callWorkerProviderTyped(
+        providerKey: String,
+        workerUrl: String,
+        authToken: String,
+        effectiveModel: String,
+        userMessage: String,
+        history: List<Pair<String, String>>,
+        toolCatalogJson: String,
+        screenContext: String,
+        languageLabel: String,
+        personalityDirective: String = "",
+        memoryContext: String = "",
+        awarenessContext: String = ""
+    ): Pair<String, ReasoningDecision> = withContext(Dispatchers.IO) {
+        val engineId = when (providerKey.lowercase()) {
+            "openai" -> BrainEngineId.OPENAI
+            "gemini" -> BrainEngineId.GEMINI
+            "modal", "deepseek", "openai_compatible" -> BrainEngineId.OLLAMA
+            else -> BrainEngineId.WORKERS_AI
+        }
+        val endpoint = UltraSettings.buildWorkerEndpointUrl(workerUrl, "/api/voice")
+        val effectiveToken = try {
+            requireWorkerToken(authToken)
+        } catch (err: Throwable) {
+            throw BrainEngineException(
+                engineId,
+                BrainErrorType.AUTHENTICATION_FAILED,
+                401,
+                BrainErrorClassifier.redactSensitive(err.message ?: MISSING_WORKER_TOKEN_MSG),
+                err
+            )
+        }
+        val trimmedMessage = userMessage.trim()
+        val dedupedHistory = history.takeLast(10).let { list ->
+            val last = list.lastOrNull()
+            if (last != null && last.first.equals("user", ignoreCase = true) && last.second.trim() == trimmedMessage) {
+                list.dropLast(1)
+            } else list
+        }
+        val historyArray = JSONArray().apply {
+            dedupedHistory.forEach { (role, content) ->
+                put(JSONObject().put("role", role).put("content", content.take(1500)))
+            }
+        }
+        val bodyJson = JSONObject().apply {
+            put("message", userMessage)
+            put("prompt", userMessage)
+            put("provider", providerKey.ifBlank { "workers_ai" })
+            put("freeFirst", providerKey == "workers_ai" || providerKey == "modal")
+            put("model", effectiveModel)
+            put("language", languageLabel)
+            put("history", historyArray)
+            put("tools", toolCatalogJson)
+            if (screenContext.isNotBlank()) put("screenContext", screenContext)
+            if (personalityDirective.isNotBlank()) put("personality", personalityDirective)
+            if (memoryContext.isNotBlank() && memoryContext != "None") put("memoryContext", memoryContext)
+            if (awarenessContext.isNotBlank()) put("awarenessContext", awarenessContext)
+        }
+        val reqBuilder = Request.Builder()
+            .url(endpoint)
+            .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+        attachWorkerHeaders(reqBuilder, effectiveToken)
+        try {
+            httpClient.newCall(reqBuilder.build()).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val obj = runCatching { JSONObject(raw) }.getOrNull()
+                    val normHint = obj?.optString("normalizedError", "").orEmpty()
+                    val msg = parseWorkerError(response.code, raw)
+                    _onlineDiagnostic.value = msg
+                    throw BrainErrorClassifier.classifyHttpAndMessage(engineId, response.code, msg, normHint)
+                }
+                val parsed = parseWorkerAgentResponse(raw)
+                return@use parsed.getOrElse { err ->
+                    throw BrainEngineException(
+                        engineId,
+                        BrainErrorType.INVALID_RESPONSE,
+                        response.code,
+                        BrainErrorClassifier.redactSensitive(err.message ?: "Invalid worker response"),
+                        err
+                    )
+                }.also { (label, _) ->
+                    _lastUsedProvider.value = label.removePrefix("Online • ")
+                    _lastStreamProvider.value = label
+                    _onlineDiagnostic.value = "Connected ($label)"
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (be: BrainEngineException) {
+            throw be
+        } catch (t: Throwable) {
+            throw BrainErrorClassifier.classifyThrowable(engineId, t)
+        }
+    }
+
+    fun buildSharedPlannerPrompt(
+        userMessage: String,
+        history: List<Pair<String, String>>,
+        memoryContext: String,
+        toolCatalogJson: String,
+        screenContext: String,
+        languageLabel: String,
+        speedProfile: AiSpeedProfile,
+        userDisplayName: String,
+        personalityDirective: String = "",
+        awarenessContext: String = ""
+    ): String = buildPlannerPrompt(
+        userMessage = userMessage,
+        history = history,
+        memoryContext = memoryContext,
+        toolCatalogJson = toolCatalogJson,
+        screenContext = screenContext,
+        languageLabel = languageLabel,
+        speedProfile = speedProfile,
+        userDisplayName = userDisplayName,
+        personalityDirective = personalityDirective,
+        awarenessContext = awarenessContext
+    )
+
+    fun parseDecisionFromTextOrJson(rawOutput: String, providerLabel: String): Pair<String, ReasoningDecision> {
+        val trimmed = rawOutput.trim()
+        val parsed = runCatching {
+            val jsonCandidate = when {
+                trimmed.startsWith("{") -> trimmed
+                trimmed.contains("{") && trimmed.contains("}") -> {
+                    val start = trimmed.indexOf('{')
+                    val end = trimmed.lastIndexOf('}')
+                    if (start in 0 until end) trimmed.substring(start, end + 1) else ""
+                }
+                else -> ""
+            }
+            if (jsonCandidate.isNotBlank()) {
+                val obj = JSONObject(jsonCandidate)
+                if (obj.has("reply") || obj.has("toolCalls")) {
+                    return@runCatching parseDecisionJson(jsonCandidate)
+                }
+            }
+            null
+        }.getOrNull()
+        val decision = parsed ?: ReasoningDecision(
+            thoughtSummary = "Analyzed via $providerLabel",
+            directReply = trimmed.ifBlank { "Ready." },
+            plannedTools = emptyList(),
+            nextActionNeeded = false
+        )
+        return providerLabel to decision
+    }
+
     private suspend fun callFirebaseAiPlanner(
         configuredModel: String,
         timeoutMs: Long,
@@ -1054,6 +1253,26 @@ Instructions:
         )
     }
 
+    fun streamFirebaseGemini(
+        configuredModel: String,
+        timeoutMs: Long,
+        prompt: String,
+        history: List<Pair<String, String>>,
+        languageLabel: String
+    ): Flow<String> {
+        val firebaseReady = runCatching { FirebaseApp.getInstance() }.isSuccess
+        if (!firebaseReady || firebaseAiRejectedForSession) {
+            return flow {
+                throw BrainEngineException(
+                    BrainEngineId.GEMINI,
+                    BrainErrorType.PROVIDER_DISABLED,
+                    message = "Firebase Gemini unavailable"
+                )
+            }
+        }
+        return streamFromGemini(configuredModel, timeoutMs, prompt, history, languageLabel)
+    }
+
     private fun streamFromGemini(
         configuredModel: String,
         timeoutMs: Long,
@@ -1301,6 +1520,11 @@ $userMessage
             } else {
                 bindings?.optBoolean("workersAi", fallbackAi) ?: fallbackAi
             }
+            val modalVerified = if (hasProbe) {
+                probeProviders?.optJSONObject("modal")?.optBoolean("ok", false) ?: false
+            } else {
+                bindings?.optBoolean("modalConfigured", false) ?: false
+            }
             val cloudMemoryReady = (bindings?.optBoolean("cloudMemoryReady", false) ?: false) && d1Connected
 
             if (!verified) {
@@ -1321,12 +1545,13 @@ $userMessage
                     liveProbed = hasProbe,
                     cloudMemoryReady = cloudMemoryReady,
                     version = version,
-                    statusMessage = errMsg
+                    statusMessage = errMsg,
+                    modalConnected = modalVerified
                 )
             }
 
             val probeTag = if (hasProbe) "Live Verified" else "Bindings"
-            val summary = "v$version, Status=$statusText, Auth=Verified, Mode=$probeTag, AI=$workersAiVerified, Gemini=$geminiVerified, OpenAI=$openAiVerified, D1=$d1Connected, KV=$kvConnected"
+            val summary = "v$version, Status=$statusText, Auth=Verified, Mode=$probeTag, AI=$workersAiVerified, Modal=$modalVerified, Gemini=$geminiVerified, OpenAI=$openAiVerified, D1=$d1Connected, KV=$kvConnected"
             return WorkerHealthSnapshot(
                 checked = true,
                 workerConnected = true,
@@ -1340,7 +1565,8 @@ $userMessage
                 liveProbed = hasProbe,
                 cloudMemoryReady = cloudMemoryReady,
                 version = version,
-                statusMessage = "Health OK • Auth Verified ($summary)"
+                statusMessage = "Health OK • Auth Verified ($summary)",
+                modalConnected = modalVerified
             )
         }
 

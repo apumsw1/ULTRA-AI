@@ -90,7 +90,8 @@ fun IntelligenceScreen(
     onDeleteMemory: (String) -> Unit,
     onExportMemories: () -> Unit = {},
     onClearAllMemories: () -> Unit,
-    onRunRetentionPurge: () -> Unit
+    onRunRetentionPurge: () -> Unit,
+    onOpenFreeBrainSettings: () -> Unit = {}
 ) {
     var selectedSubTab by rememberSaveable { mutableIntStateOf(0) }
 
@@ -122,7 +123,7 @@ fun IntelligenceScreen(
         }
 
         when (selectedSubTab) {
-            0 -> BrainAgentsTab(copy, settings, brainTelemetry, feedbackStats)
+            0 -> BrainAgentsTab(copy, settings, brainTelemetry, feedbackStats, onOpenFreeBrainSettings)
             1 -> DeepResearchTab(
                 researchState = researchState,
                 savedReports = savedResearchReports,
@@ -159,7 +160,8 @@ private fun BrainAgentsTab(
     copy: UiCopy,
     settings: UltraSettings,
     telemetry: BrainTelemetryState,
-    stats: AgentHealthStats
+    stats: AgentHealthStats,
+    onOpenFreeBrainSettings: () -> Unit = {}
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -192,6 +194,11 @@ private fun BrainAgentsTab(
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
+                    "Brain Engine: ${telemetry.activeBrainEngine}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = EmeraldVerified
+                )
+                Text(
                     "Identity: ${settings.assistantName} (${settings.personalityMode.label}) • Lang: ${telemetry.lastDetectedLanguage.uppercase()} • Tone: ${telemetry.lastEmotionalTone}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -200,6 +207,12 @@ private fun BrainAgentsTab(
                     "Task: ${telemetry.currentTask}",
                     style = MaterialTheme.typography.bodyMedium
                 )
+                OutlinedButton(
+                    onClick = onOpenFreeBrainSettings,
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("intelligence_open_free_brain_button")
+                ) {
+                    Text("Configure Hybrid Free Brain & Local Models")
+                }
             }
         }
 

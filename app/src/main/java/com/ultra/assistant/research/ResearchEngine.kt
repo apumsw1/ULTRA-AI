@@ -37,7 +37,8 @@ class ResearchEngine(
     private val settingsRepository: LocalSettingsRepository,
     private val networkMonitor: NetworkMonitor
 ) {
-    private val dao = UltraDatabase.getInstance(context.applicationContext).researchReportDao()
+    private val appContext = context.applicationContext
+    private val dao = UltraDatabase.getInstance(appContext).researchReportDao()
 
     private val httpClient = OkHttpClient.Builder()
         .cache(null)
@@ -124,7 +125,22 @@ class ResearchEngine(
             return Result.success(report)
         }
 
-        val errMsg = firebaseRes.exceptionOrNull()?.message
+        // 3. Hybrid Free Brain fallback (Workers AI / Ollama / Modal DeepSeek / Local AI) if both Worker & Gemini failed
+        val hybridRes = executeHybridBrainResearchFallback(
+            query = cleanQuery,
+            mode = mode,
+            languageHint = languageHint,
+            priorError = firebaseRes.exceptionOrNull()?.message ?: workerRes.exceptionOrNull()?.message
+        )
+        if (hybridRes.isSuccess) {
+            val report = hybridRes.getOrThrow()
+            persistReport(report)
+            _uiState.value = ResearchUiState.Completed(report)
+            return Result.success(report)
+        }
+
+        val errMsg = hybridRes.exceptionOrNull()?.message
+            ?: firebaseRes.exceptionOrNull()?.message
             ?: workerRes.exceptionOrNull()?.message
             ?: "Research request failed."
         _uiState.value = ResearchUiState.Failed(errMsg)
@@ -243,6 +259,49 @@ Mode guidance: ${mode.description}.
                 limitations = obj.optString("limitations", "Synthesized from model knowledge; live web gateway unavailable.").trim(),
                 recommendations = obj.optString("recommendations", "").trim(),
                 providerLabel = "Firebase AI • Gemini Research"
+            )
+            Result.success(report)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun executeHybridBrainResearchFallback(
+        query: String,
+        mode: ResearchMode,
+        languageHint: String,
+        priorError: String?
+    ): Result<ResearchReport> {
+        return try {
+            _uiState.value = ResearchUiState.Running(query, mode, "Synthesizing research via Hybrid Free Brain...")
+            val router = com.ultra.assistant.UltraRuntime.ultraBrainRouter(appContext)
+            val prompt = """
+Conduct ${mode.label} analysis on: "$query".
+Language preference: $languageHint.
+Note: Live web gateway unavailable (${priorError.orEmpty()}). Do NOT fabricate URLs or citations. Provide clear executive summary, detailed findings, limitations, and recommendations.
+            """.trimIndent()
+            val (providerLabel, decision) = router.reasonAndPlanWithContext(
+                userMessage = prompt,
+                history = emptyList(),
+                memoryContext = "",
+                toolCatalogJson = "[]",
+                screenContext = "",
+                languageLabel = languageHint,
+                isCompound = false
+            ).getOrThrow()
+            val report = ResearchReport(
+                id = "res_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                query = query,
+                mode = mode,
+                executiveSummary = decision.directReply.take(500).ifBlank { "Analysis ready." },
+                detailedFindings = decision.directReply,
+                citations = emptyList(),
+                contradictions = "",
+                limitations = "Synthesized via $providerLabel without live web gateway citations.",
+                recommendations = decision.thoughtSummary,
+                providerLabel = providerLabel
             )
             Result.success(report)
         } catch (e: CancellationException) {

@@ -37,12 +37,19 @@ data class BrainTelemetryState(
     val lastDetectedLanguage: String = "Auto",
     val lastEmotionalTone: String = "Neutral",
     val thinkingSteps: List<ThinkingStep> = emptyList(),
-    val recentHandoffs: List<AgentHandoffEvent> = emptyList()
+    val recentHandoffs: List<AgentHandoffEvent> = emptyList(),
+    val activeBrainEngine: String = "Hybrid Free Brain"
 )
 
 class AgentOrchestrator {
     private val _telemetry = MutableStateFlow(BrainTelemetryState())
     val telemetry: StateFlow<BrainTelemetryState> = _telemetry.asStateFlow()
+
+    fun updateActiveBrainEngine(engineLabel: String) {
+        if (engineLabel.isNotBlank()) {
+            _telemetry.value = _telemetry.value.copy(activeBrainEngine = engineLabel.take(64))
+        }
+    }
 
     fun selectPrimaryAgent(intent: IntentAnalysis, input: String): AgentRole {
         val lower = input.lowercase()

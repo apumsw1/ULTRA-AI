@@ -12,9 +12,14 @@ import com.ultra.assistant.awareness.AwarenessSnapshot
 import com.ultra.assistant.brain.AgentExecutionReport
 import com.ultra.assistant.brain.AgentHealthStats
 import com.ultra.assistant.brain.AgentManager
+import com.ultra.assistant.brain.BrainEngineId
 import com.ultra.assistant.brain.BrainTelemetryState
 import com.ultra.assistant.brain.PendingToolConfirmation
+import com.ultra.assistant.brain.ProviderConnectionTestResult
+import com.ultra.assistant.brain.ProviderHealthManager
+import com.ultra.assistant.brain.ProviderHealthRecord
 import com.ultra.assistant.brain.UiState
+import com.ultra.assistant.brain.UltraBrainRouter
 import com.ultra.assistant.brain.WorkerHealthSnapshot
 import com.ultra.assistant.control.AccessibleScreenSnapshot
 import com.ultra.assistant.control.AppController
@@ -42,6 +47,14 @@ import com.ultra.assistant.firebase.CloudSyncRepository
 import com.ultra.assistant.firebase.SyncedMemory
 import com.ultra.assistant.firebase.authStateFlow
 import com.ultra.assistant.firebase.isFirebaseInitialized
+import com.ultra.assistant.localai.DeviceCapabilities
+import com.ultra.assistant.localai.DeviceCapabilityDetector
+import com.ultra.assistant.localai.InstalledLocalModel
+import com.ultra.assistant.localai.LocalInferenceEngine
+import com.ultra.assistant.localai.LocalModelManager
+import com.ultra.assistant.localai.ModelDownloadManager
+import com.ultra.assistant.localai.ModelDownloadState
+import com.ultra.assistant.localai.OllamaClient
 import com.ultra.assistant.memory.AuditLogEntity
 import com.ultra.assistant.memory.AutomationRuleEntity
 import com.ultra.assistant.memory.CloudMemorySyncStatus
@@ -80,7 +93,14 @@ class UltraViewModel(
     private val memoryManager: MemoryManager,
     private val agentManager: AgentManager,
     private val networkMonitor: NetworkMonitor = NetworkMonitor(appContext),
-    private val d1CloudMemoryClient: D1CloudMemoryClient = UltraRuntime.d1CloudMemoryClient(appContext)
+    private val d1CloudMemoryClient: D1CloudMemoryClient = UltraRuntime.d1CloudMemoryClient(appContext),
+    private val healthManager: ProviderHealthManager = UltraRuntime.providerHealthManager(),
+    private val ultraBrainRouter: UltraBrainRouter = UltraRuntime.ultraBrainRouter(appContext),
+    private val capabilityDetector: DeviceCapabilityDetector = UltraRuntime.deviceCapabilityDetector(appContext),
+    private val localModelManager: LocalModelManager = UltraRuntime.localModelManager(appContext),
+    private val modelDownloadManager: ModelDownloadManager = UltraRuntime.modelDownloadManager(appContext),
+    private val localInferenceEngine: LocalInferenceEngine = UltraRuntime.localInferenceEngine(appContext),
+    private val ollamaClient: OllamaClient = UltraRuntime.ollamaClient()
 ) : ViewModel() {
 
     private val appController = AppController(appContext)
@@ -273,6 +293,26 @@ class UltraViewModel(
 
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+    // Hybrid Free Brain & Local Model Flows
+    val providerHealthMap: StateFlow<Map<BrainEngineId, ProviderHealthRecord>> = healthManager.healthState
+    val activeBrainEngine: StateFlow<BrainEngineId?> = healthManager.activeEngine
+    val routingNote: StateFlow<String> = healthManager.lastRoutingNote
+    val installedLocalModels: StateFlow<Map<String, InstalledLocalModel>> = localModelManager.installedModels
+    val localDownloadState: StateFlow<ModelDownloadState> = modelDownloadManager.downloadState
+    val loadedLocalModelId: StateFlow<String?> = localInferenceEngine.loadedModelId
+
+    private val _deviceCapabilities = MutableStateFlow(capabilityDetector.detect())
+    val deviceCapabilities: StateFlow<DeviceCapabilities> = _deviceCapabilities.asStateFlow()
+
+    private val _connectionTestResults = MutableStateFlow<List<ProviderConnectionTestResult>>(emptyList())
+    val connectionTestResults: StateFlow<List<ProviderConnectionTestResult>> = _connectionTestResults.asStateFlow()
+
+    private val _discoveredOllamaModels = MutableStateFlow<List<String>>(emptyList())
+    val discoveredOllamaModels: StateFlow<List<String>> = _discoveredOllamaModels.asStateFlow()
+
+    private val _isTestingConnections = MutableStateFlow(false)
+    val isTestingConnections: StateFlow<Boolean> = _isTestingConnections.asStateFlow()
 
     val registeredTools: List<UltraTool> = agentManager.toolRegistry.allTools()
 
@@ -979,6 +1019,197 @@ class UltraViewModel(
 
     fun openSystemSettings(action: String) {
         appController.openSettingsAction(action)
+    }
+
+    fun refreshLocalAiCapabilities() {
+        _deviceCapabilities.value = capabilityDetector.detect()
+        localModelManager.refreshInstalledModels()
+    }
+
+    fun toggleBrainEngine(engineId: BrainEngineId, enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.updateSettings { s ->
+                when (engineId) {
+                    BrainEngineId.LOCAL_AI -> s.copy(localAiEnabled = enabled)
+                    BrainEngineId.WORKERS_AI -> s.copy(workersAiEnabled = enabled)
+                    BrainEngineId.OLLAMA -> s.copy(ollamaEnabled = enabled)
+                    BrainEngineId.GEMINI -> s.copy(geminiEnabled = enabled)
+                    BrainEngineId.OPENAI -> s.copy(openaiEnabled = enabled)
+                    BrainEngineId.RULE_FALLBACK -> s.copy(ruleFallbackEnabled = enabled)
+                }
+            }
+        }
+    }
+
+    fun updateAutoFallback(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.updateSettings { it.copy(autoFallbackEnabled = enabled) }
+        }
+    }
+
+    fun moveBrainPriority(engineId: BrainEngineId, delta: Int) {
+        viewModelScope.launch {
+            settingsRepository.updateSettings { s ->
+                val list = UltraSettings.normalizePriorityOrder(s.enginePriorityOrder).toMutableList()
+                val idx = list.indexOf(engineId.id)
+                val targetIdx = idx + delta
+                if (idx >= 0 && targetIdx in list.indices) {
+                    val moved = list.removeAt(idx)
+                    list.add(targetIdx, moved)
+                }
+                s.copy(enginePriorityOrder = list)
+            }
+        }
+    }
+
+    fun applyPriorityPreset(preset: List<String>, label: String) {
+        viewModelScope.launch {
+            settingsRepository.updateSettings {
+                it.copy(enginePriorityOrder = UltraSettings.normalizePriorityOrder(preset))
+            }
+            _statusBanner.value = "Applied $label routing preset."
+        }
+    }
+
+    fun updateWorkersAiModel(model: String) {
+        val clean = model.trim().ifBlank { UltraSettings.DEFAULT_WORKERS_AI_MODEL }
+        viewModelScope.launch {
+            settingsRepository.updateSettings { it.copy(workersAiModel = clean) }
+            _statusBanner.value = "Workers AI model set to $clean."
+        }
+    }
+
+    fun updateOllamaConfig(endpoint: String, model: String, token: String) {
+        val normalizedEndpoint = UltraSettings.normalizeOpenAiCompatibleEndpoint(endpoint)
+        val cleanModel = model.trim().ifBlank { "llama3.2:3b" }
+        val cleanToken = UltraSettings.sanitizeOptionalApiToken(token)
+        viewModelScope.launch {
+            settingsRepository.updateSettings {
+                it.copy(
+                    ollamaEndpoint = normalizedEndpoint,
+                    ollamaModel = cleanModel,
+                    ollamaAuthToken = cleanToken
+                )
+            }
+            _statusBanner.value = "Endpoint saved ($cleanModel)."
+        }
+    }
+
+    fun applyModalDeepSeekPreset() {
+        viewModelScope.launch {
+            settingsRepository.updateSettings {
+                it.copy(
+                    ollamaEnabled = true,
+                    ollamaEndpoint = UltraSettings.DEFAULT_MODAL_DEEPSEEK_ENDPOINT,
+                    ollamaModel = UltraSettings.DEFAULT_MODAL_DEEPSEEK_MODEL
+                )
+            }
+            _statusBanner.value = "Configured Modal DeepSeek v4.1 Flash preset."
+        }
+    }
+
+    fun discoverOllamaModels(endpoint: String, token: String) {
+        viewModelScope.launch {
+            val res = ollamaClient.fetchAvailableModels(endpoint, token)
+            res.fold(
+                onSuccess = { models ->
+                    _discoveredOllamaModels.value = models
+                    _statusBanner.value = if (models.isEmpty()) {
+                        "Connected, but endpoint returned 0 models."
+                    } else {
+                        "Discovered ${models.size} model(s): ${models.take(3).joinToString()}"
+                    }
+                },
+                onFailure = { err ->
+                    _statusBanner.value = err.message ?: "Unable to discover models."
+                }
+            )
+        }
+    }
+
+    fun selectLocalModel(modelId: String) {
+        viewModelScope.launch {
+            settingsRepository.updateSettings { it.copy(selectedLocalModelId = modelId) }
+            _statusBanner.value = "Selected local model: $modelId."
+        }
+    }
+
+    fun updateLocalAutoUnloadMinutes(minutes: Int) {
+        viewModelScope.launch {
+            settingsRepository.updateSettings { it.copy(localModelAutoUnloadMinutes = minutes.coerceIn(1, 60)) }
+        }
+    }
+
+    fun downloadLocalModel(modelId: String) {
+        viewModelScope.launch {
+            val res = modelDownloadManager.downloadModel(modelId)
+            res.fold(
+                onSuccess = { installed ->
+                    settingsRepository.updateSettings { it.copy(selectedLocalModelId = installed.spec.id) }
+                    _statusBanner.value = "${installed.spec.displayName} verified & ready."
+                },
+                onFailure = { err ->
+                    if (err !is CancellationException) {
+                        _statusBanner.value = err.message ?: "Model download failed."
+                    }
+                }
+            )
+        }
+    }
+
+    fun cancelLocalModelDownload() {
+        modelDownloadManager.cancelDownload()
+        _statusBanner.value = "Model download cancelled."
+    }
+
+    fun verifyLocalModel(modelId: String) {
+        viewModelScope.launch {
+            val res = localModelManager.verifyModelIntegrity(modelId, deleteIfCorrupted = true)
+            _statusBanner.value = if (res.valid) {
+                "Verified $modelId (SHA-256 & GGUF header valid)."
+            } else {
+                "Verification failed for $modelId: ${res.reason}"
+            }
+        }
+    }
+
+    fun deleteLocalModel(modelId: String) {
+        viewModelScope.launch {
+            if (loadedLocalModelId.value == modelId) {
+                localInferenceEngine.unloadModel()
+            }
+            localModelManager.deleteModel(modelId)
+            _statusBanner.value = "Removed local model $modelId."
+        }
+    }
+
+    fun unloadLocalModel() {
+        viewModelScope.launch {
+            localInferenceEngine.unloadModel()
+            _statusBanner.value = "Unloaded local model from RAM."
+        }
+    }
+
+    fun testAllBrainConnections() {
+        if (_isTestingConnections.value) return
+        viewModelScope.launch {
+            _isTestingConnections.value = true
+            try {
+                val results = ultraBrainRouter.testAllConnections()
+                _connectionTestResults.value = results
+                val readyCount = results.count { it.success }
+                _statusBanner.value = "Tested ${results.size} engine(s): $readyCount ready for inference."
+            } finally {
+                _isTestingConnections.value = false
+            }
+        }
+    }
+
+    fun clearTemporaryProviderErrors() {
+        healthManager.clearTemporaryErrors()
+        _connectionTestResults.value = emptyList()
+        agentManager.modelRouter.clearTransientDiagnostic()
+        _statusBanner.value = "Cleared temporary provider cooldowns & errors."
     }
 
     fun clearStatusBanner() {

@@ -5,10 +5,23 @@ import com.ultra.assistant.awareness.AwarenessEngine
 import com.ultra.assistant.brain.AgentManager
 import com.ultra.assistant.brain.AgentOrchestrator
 import com.ultra.assistant.brain.FeedbackLearningManager
+import com.ultra.assistant.brain.IntentEngine
+import com.ultra.assistant.brain.ModelRouter
+import com.ultra.assistant.brain.OfflineAssistantEngine
+import com.ultra.assistant.brain.ProviderHealthManager
+import com.ultra.assistant.brain.ReasoningDecision
+import com.ultra.assistant.brain.RuleBasedFallbackEngine
+import com.ultra.assistant.brain.UltraBrainRouter
 import com.ultra.assistant.control.NotificationRepository
+import com.ultra.assistant.control.ScreenController
 import com.ultra.assistant.data.LocalSettingsRepository
 import com.ultra.assistant.data.NetworkMonitor
 import com.ultra.assistant.firebase.CloudSyncRepository
+import com.ultra.assistant.localai.DeviceCapabilityDetector
+import com.ultra.assistant.localai.LocalInferenceEngine
+import com.ultra.assistant.localai.LocalModelManager
+import com.ultra.assistant.localai.ModelDownloadManager
+import com.ultra.assistant.localai.OllamaClient
 import com.ultra.assistant.memory.D1CloudMemoryClient
 import com.ultra.assistant.memory.MemoryManager
 import com.ultra.assistant.research.ResearchEngine
@@ -16,7 +29,8 @@ import com.ultra.assistant.security.SecurityManager
 
 /**
  * Process-scoped runtime holder so foreground VoiceAssistantService and UI ViewModels
- * share one MemoryManager, ResearchEngine, AwarenessEngine, SecurityManager, Orchestrator, and AgentManager.
+ * share one MemoryManager, ResearchEngine, AwarenessEngine, SecurityManager, Orchestrator,
+ * Hybrid Free Brain Router, and AgentManager.
  */
 object UltraRuntime {
     @Volatile
@@ -48,6 +62,30 @@ object UltraRuntime {
 
     @Volatile
     private var orchestratorInst: AgentOrchestrator? = null
+
+    @Volatile
+    private var modelRouterInst: ModelRouter? = null
+
+    @Volatile
+    private var capabilityDetectorInst: DeviceCapabilityDetector? = null
+
+    @Volatile
+    private var localModelMgr: LocalModelManager? = null
+
+    @Volatile
+    private var modelDownloadMgr: ModelDownloadManager? = null
+
+    @Volatile
+    private var localInferenceEng: LocalInferenceEngine? = null
+
+    @Volatile
+    private var ollamaClientInst: OllamaClient? = null
+
+    @Volatile
+    private var healthManagerInst: ProviderHealthManager? = null
+
+    @Volatile
+    private var brainRouterInst: UltraBrainRouter? = null
 
     @Volatile
     private var agentMgr: AgentManager? = null
@@ -118,6 +156,83 @@ object UltraRuntime {
             orchestratorInst ?: AgentOrchestrator().also { orchestratorInst = it }
         }
 
+    fun modelRouter(context: Context): ModelRouter =
+        modelRouterInst ?: synchronized(this) {
+            modelRouterInst ?: ModelRouter(
+                settingsRepository = settingsRepository(context),
+                networkMonitor = networkMonitor(context)
+            ).also { modelRouterInst = it }
+        }
+
+    fun deviceCapabilityDetector(context: Context): DeviceCapabilityDetector =
+        capabilityDetectorInst ?: synchronized(this) {
+            capabilityDetectorInst ?: DeviceCapabilityDetector(context.applicationContext).also {
+                capabilityDetectorInst = it
+            }
+        }
+
+    fun localModelManager(context: Context): LocalModelManager =
+        localModelMgr ?: synchronized(this) {
+            localModelMgr ?: LocalModelManager(context.applicationContext).also { localModelMgr = it }
+        }
+
+    fun modelDownloadManager(context: Context): ModelDownloadManager =
+        modelDownloadMgr ?: synchronized(this) {
+            modelDownloadMgr ?: ModelDownloadManager(
+                modelManager = localModelManager(context),
+                capabilityDetector = deviceCapabilityDetector(context)
+            ).also { modelDownloadMgr = it }
+        }
+
+    fun localInferenceEngine(context: Context): LocalInferenceEngine =
+        localInferenceEng ?: synchronized(this) {
+            localInferenceEng ?: LocalInferenceEngine(
+                modelManager = localModelManager(context),
+                capabilityDetector = deviceCapabilityDetector(context)
+            ).also { localInferenceEng = it }
+        }
+
+    fun ollamaClient(): OllamaClient =
+        ollamaClientInst ?: synchronized(this) {
+            ollamaClientInst ?: OllamaClient().also { ollamaClientInst = it }
+        }
+
+    fun providerHealthManager(): ProviderHealthManager =
+        healthManagerInst ?: synchronized(this) {
+            healthManagerInst ?: ProviderHealthManager().also { healthManagerInst = it }
+        }
+
+    fun ultraBrainRouter(context: Context): UltraBrainRouter =
+        brainRouterInst ?: synchronized(this) {
+            val appCtx = context.applicationContext
+            val router = modelRouter(appCtx)
+            val offlineEngine = OfflineAssistantEngine(
+                context = appCtx,
+                memoryManager = memoryManager(appCtx),
+                settingsRepository = settingsRepository(appCtx)
+            )
+            val fastPathResolver = com.ultra.assistant.brain.ReasoningEngine(
+                context = appCtx,
+                aiEngine = router,
+                settingsRepository = settingsRepository(appCtx),
+                networkMonitor = networkMonitor(appCtx),
+                memoryManager = memoryManager(appCtx)
+            )
+            val ruleFallback = RuleBasedFallbackEngine(
+                offlineAssistantEngine = offlineEngine,
+                localFastPathResolver = { input, intent -> fastPathResolver.buildLocalFastPath(input, intent) }
+            )
+            brainRouterInst ?: UltraBrainRouter(
+                settingsRepository = settingsRepository(appCtx),
+                modelRouter = router,
+                localInferenceEngine = localInferenceEngine(appCtx),
+                ollamaClient = ollamaClient(),
+                healthManager = providerHealthManager(),
+                networkMonitor = networkMonitor(appCtx),
+                ruleFallbackEngine = ruleFallback
+            ).also { brainRouterInst = it }
+        }
+
     fun agentManager(context: Context): AgentManager =
         agentMgr ?: synchronized(this) {
             val appCtx = context.applicationContext
@@ -130,7 +245,9 @@ object UltraRuntime {
                 awarenessEngine = awarenessEngine(appCtx),
                 securityManager = securityManager(appCtx),
                 feedbackLearningManager = feedbackLearningManager(appCtx),
-                agentOrchestrator = agentOrchestrator()
+                agentOrchestrator = agentOrchestrator(),
+                modelRouter = modelRouter(appCtx),
+                brainEngine = ultraBrainRouter(appCtx)
             ).also { agentMgr = it }
         }
 
@@ -158,6 +275,14 @@ object UltraRuntime {
             securityMgr = null
             feedbackMgr = null
             orchestratorInst = null
+            modelRouterInst = null
+            capabilityDetectorInst = null
+            localModelMgr = null
+            modelDownloadMgr = null
+            localInferenceEng = null
+            ollamaClientInst = null
+            healthManagerInst = null
+            brainRouterInst = null
             agentMgr = null
         }
     }

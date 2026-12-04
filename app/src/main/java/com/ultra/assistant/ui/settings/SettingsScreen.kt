@@ -109,6 +109,7 @@ fun SettingsScreen(
     onUpdateSpeedProfile: (AiSpeedProfile) -> Unit,
     onUpdateAiConfig: (AiProviderMode, String, String, String) -> Unit,
     onTestWorkerConnection: (String, String) -> Unit,
+    onOpenFreeBrainSettings: () -> Unit = {},
     onUpdateVoiceGender: (VoiceGender) -> Unit,
     onSelectLanguage: (String) -> Unit,
     onUpdateLanguageAutoDetect: (Boolean) -> Unit,
@@ -391,6 +392,16 @@ fun SettingsScreen(
                     ) {
                         Text("Test Cloudflare")
                     }
+                }
+
+                OutlinedButton(
+                    onClick = onOpenFreeBrainSettings,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_open_free_brain_button")
+                ) {
+                    Text("Hybrid Free Brain, Local GGUF & Modal DeepSeek Hub")
                 }
             }
         }

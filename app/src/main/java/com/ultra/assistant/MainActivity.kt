@@ -88,6 +88,7 @@ import com.ultra.assistant.ui.components.ChatBackgroundLayer
 import com.ultra.assistant.ui.components.SensitiveConfirmationDialog
 import com.ultra.assistant.ui.home.HomeScreen
 import com.ultra.assistant.ui.intelligence.IntelligenceScreen
+import com.ultra.assistant.ui.settings.LocalModelSettingsScreen
 import com.ultra.assistant.ui.settings.SettingsScreen
 import com.ultra.assistant.ui.theme.UltraTheme
 import com.ultra.assistant.ui.tools.ToolsAndControlScreen
@@ -101,6 +102,7 @@ object UltraRoutes {
     const val AUTOMATION = "automation"
     const val APPS = "apps"
     const val SETTINGS = "settings"
+    const val FREE_BRAIN = "free_brain"
 }
 
 private data class NavTab(
@@ -253,6 +255,16 @@ fun UltraAuthenticatedShell(
     val signedInEmail by viewModel.signedInEmail.collectAsStateWithLifecycle()
     val cloudMemoryStatus by viewModel.cloudMemoryStatus.collectAsStateWithLifecycle()
     val cloudMemoryStatusMessage by viewModel.cloudMemoryStatusMessage.collectAsStateWithLifecycle()
+    val providerHealthMap by viewModel.providerHealthMap.collectAsStateWithLifecycle()
+    val activeBrainEngine by viewModel.activeBrainEngine.collectAsStateWithLifecycle()
+    val routingNote by viewModel.routingNote.collectAsStateWithLifecycle()
+    val installedLocalModels by viewModel.installedLocalModels.collectAsStateWithLifecycle()
+    val localDownloadState by viewModel.localDownloadState.collectAsStateWithLifecycle()
+    val loadedLocalModelId by viewModel.loadedLocalModelId.collectAsStateWithLifecycle()
+    val deviceCapabilities by viewModel.deviceCapabilities.collectAsStateWithLifecycle()
+    val connectionTestResults by viewModel.connectionTestResults.collectAsStateWithLifecycle()
+    val discoveredOllamaModels by viewModel.discoveredOllamaModels.collectAsStateWithLifecycle()
+    val isTestingConnections by viewModel.isTestingConnections.collectAsStateWithLifecycle()
     val authScope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
     val handleGoogleSignIn: () -> Unit = {
@@ -745,7 +757,13 @@ fun UltraAuthenticatedShell(
                                     onDeleteMemory = viewModel::deleteMemory,
                                     onExportMemories = exportMemoriesAction,
                                     onClearAllMemories = viewModel::clearAllPersistedAndSessionMemories,
-                                    onRunRetentionPurge = viewModel::runRetentionPurge
+                                    onRunRetentionPurge = viewModel::runRetentionPurge,
+                                    onOpenFreeBrainSettings = {
+                                        viewModel.refreshLocalAiCapabilities()
+                                        navController.navigate(UltraRoutes.FREE_BRAIN) {
+                                            launchSingleTop = true
+                                        }
+                                    }
                                 )
                             }
                             composable(UltraRoutes.VOICE) {
@@ -862,6 +880,12 @@ fun UltraAuthenticatedShell(
                                     onUpdateSpeedProfile = viewModel::updateSpeedProfile,
                                     onUpdateAiConfig = viewModel::updateAiConfig,
                                     onTestWorkerConnection = viewModel::testWorkerConnection,
+                                    onOpenFreeBrainSettings = {
+                                        viewModel.refreshLocalAiCapabilities()
+                                        navController.navigate(UltraRoutes.FREE_BRAIN) {
+                                            launchSingleTop = true
+                                        }
+                                    },
                                     onUpdateVoiceGender = viewModel::updateVoiceGender,
                                     onSelectLanguage = viewModel::updateLanguage,
                                     onUpdateLanguageAutoDetect = viewModel::updateLanguageAutoDetect,
@@ -907,6 +931,39 @@ fun UltraAuthenticatedShell(
                                     onOpenBatterySettings = { safeStartActivity(PermissionManager.batteryOptimizationSettingsIntent()) },
                                     onActivateDeviceAdmin = { safeStartActivity(PermissionManager.deviceAdminActivateIntent(context)) },
                                     onOpenSecuritySettings = { safeStartActivity(PermissionManager.securitySettingsIntent()) }
+                                )
+                            }
+                            composable(UltraRoutes.FREE_BRAIN) {
+                                LocalModelSettingsScreen(
+                                    settings = settings,
+                                    capabilities = deviceCapabilities,
+                                    providerHealth = providerHealthMap,
+                                    activeEngine = activeBrainEngine,
+                                    routingNote = routingNote,
+                                    installedModels = installedLocalModels,
+                                    downloadState = localDownloadState,
+                                    loadedLocalModelId = loadedLocalModelId,
+                                    discoveredOllamaModels = discoveredOllamaModels,
+                                    connectionTestResults = connectionTestResults,
+                                    isTestingConnections = isTestingConnections,
+                                    onNavigateBack = { navController.popBackStack() },
+                                    onToggleEngine = viewModel::toggleBrainEngine,
+                                    onToggleAutoFallback = viewModel::updateAutoFallback,
+                                    onMovePriority = viewModel::moveBrainPriority,
+                                    onApplyPriorityPreset = viewModel::applyPriorityPreset,
+                                    onUpdateWorkersAiModel = viewModel::updateWorkersAiModel,
+                                    onUpdateOllamaConfig = viewModel::updateOllamaConfig,
+                                    onApplyModalDeepSeekPreset = viewModel::applyModalDeepSeekPreset,
+                                    onDiscoverOllamaModels = viewModel::discoverOllamaModels,
+                                    onSelectLocalModel = viewModel::selectLocalModel,
+                                    onUpdateAutoUnloadMinutes = viewModel::updateLocalAutoUnloadMinutes,
+                                    onDownloadLocalModel = viewModel::downloadLocalModel,
+                                    onCancelDownload = viewModel::cancelLocalModelDownload,
+                                    onVerifyLocalModel = viewModel::verifyLocalModel,
+                                    onDeleteLocalModel = viewModel::deleteLocalModel,
+                                    onUnloadLocalModel = viewModel::unloadLocalModel,
+                                    onTestAllConnections = viewModel::testAllBrainConnections,
+                                    onClearTemporaryErrors = viewModel::clearTemporaryProviderErrors
                                 )
                             }
                         }

@@ -12,6 +12,16 @@ const FALLBACK_GEMINI_CHAT_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_GEMINI_TRANSCRIBE_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-tts";
 const FALLBACK_GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts";
+const DEFAULT_CF_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct";
+const DEFAULT_MODAL_MODEL = "deepseek-v4.1-flash";
+const DEFAULT_DEEPSEEK_CHAT_URL = "https://api.deepseek.com/v1/chat/completions";
+const DEFAULT_DEEPSEEK_MODEL = "deepseek-chat";
+const PROVIDER_COOLDOWN_MS = {
+  QUOTA_EXHAUSTED: 5 * 60 * 1000,
+  RATE_LIMITED: 60 * 1000,
+  AUTHENTICATION_FAILED: 2 * 60 * 1000,
+  TRANSIENT: 30 * 1000
+};
 const ALLOWED_GEMINI_CHAT_MODELS = new Set([
   "gemini-3.8-flash",
   "gemini-3.5-flash-lite",
@@ -21,6 +31,184 @@ const ALLOWED_GEMINI_TTS_MODELS = new Set([
   "gemini-3.8-flash-tts",
   "gemini-3.8-flash-lite-tts"
 ]);
+
+const envHealthRegistry = new WeakMap();
+const fallbackHealthRegistry = new Map();
+
+function getHealthMap(env) {
+  if (!env || typeof env !== "object") return fallbackHealthRegistry;
+  let map = envHealthRegistry.get(env);
+  if (!map) {
+    map = new Map();
+    envHealthRegistry.set(env, map);
+  }
+  return map;
+}
+
+function getOrCreateProviderHealth(env, providerKey) {
+  const map = getHealthMap(env);
+  let record = map.get(providerKey);
+  if (!record) {
+    record = {
+      provider: providerKey,
+      status: "uninitialized",
+      lastSuccessAt: null,
+      lastErrorAt: null,
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      cooldownUntil: 0,
+      model: null
+    };
+    map.set(providerKey, record);
+  }
+  return record;
+}
+
+function recordProviderSuccess(env, providerKey, model = null) {
+  const record = getOrCreateProviderHealth(env, providerKey);
+  record.status = "available";
+  record.lastSuccessAt = new Date().toISOString();
+  record.lastErrorCode = null;
+  record.lastErrorMessage = null;
+  record.cooldownUntil = 0;
+  if (model) record.model = model;
+}
+
+function recordProviderFailure(env, providerKey, err, model = null) {
+  const record = getOrCreateProviderHealth(env, providerKey);
+  const norm = err?.normalizedError || "NETWORK_ERROR";
+  const now = Date.now();
+  let cooldownMs = PROVIDER_COOLDOWN_MS.TRANSIENT;
+  let status = "temporarily_unavailable";
+  if (norm === "QUOTA_EXHAUSTED") {
+    cooldownMs = PROVIDER_COOLDOWN_MS.QUOTA_EXHAUSTED;
+    status = "quota_exhausted";
+  } else if (norm === "RATE_LIMITED") {
+    cooldownMs = PROVIDER_COOLDOWN_MS.RATE_LIMITED;
+    status = "quota_exhausted";
+  } else if (norm === "AUTHENTICATION_FAILED") {
+    cooldownMs = PROVIDER_COOLDOWN_MS.AUTHENTICATION_FAILED;
+    status = "authentication_failed";
+  } else if (norm === "PROVIDER_DISABLED") {
+    cooldownMs = 0;
+    status = "disabled";
+  }
+  record.status = status;
+  record.lastErrorAt = new Date(now).toISOString();
+  record.lastErrorCode = norm;
+  record.lastErrorMessage = String(redactLogValue(err?.message || "Provider failed")).slice(0, 220);
+  record.cooldownUntil = cooldownMs > 0 ? now + cooldownMs : 0;
+  if (model) record.model = model;
+}
+
+function isProviderInCooldown(env, providerKey) {
+  const map = getHealthMap(env);
+  const record = map.get(providerKey);
+  if (!record || !record.cooldownUntil) return false;
+  if (Date.now() >= record.cooldownUntil) {
+    record.cooldownUntil = 0;
+    if (record.status === "quota_exhausted" || record.status === "temporarily_unavailable") {
+      record.status = "configured";
+    }
+    return false;
+  }
+  return true;
+}
+
+function resetProviderHealth(env, targetProvider = null) {
+  const map = getHealthMap(env);
+  if (targetProvider) {
+    map.delete(targetProvider);
+  } else {
+    map.clear();
+  }
+}
+
+function resolveModalConfig(env) {
+  const rawUrl = typeof env?.MODAL_API_URL === "string" ? env.MODAL_API_URL.trim() : "";
+  const modalKey = typeof env?.MODAL_API_KEY === "string" ? env.MODAL_API_KEY.trim() : "";
+  const deepseekKey = typeof env?.DEEPSEEK_API_KEY === "string" ? env.DEEPSEEK_API_KEY.trim() : "";
+  const explicitModel = typeof env?.MODAL_MODEL === "string" ? env.MODAL_MODEL.trim() : "";
+  if (rawUrl) {
+    const cleanBase = rawUrl.replace(/\/+$/, "");
+    let chatUrl;
+    let modelsUrl;
+    if (/\/chat\/completions$/i.test(cleanBase)) {
+      chatUrl = cleanBase;
+      modelsUrl = cleanBase.replace(/\/chat\/completions$/i, "/models");
+    } else if (/\/v1$/i.test(cleanBase)) {
+      chatUrl = `${cleanBase}/chat/completions`;
+      modelsUrl = `${cleanBase}/models`;
+    } else {
+      chatUrl = `${cleanBase}/v1/chat/completions`;
+      modelsUrl = `${cleanBase}/v1/models`;
+    }
+    return {
+      configured: true,
+      mode: "modal",
+      baseUrl: cleanBase,
+      chatUrl,
+      modelsUrl,
+      apiKey: modalKey,
+      model: explicitModel || DEFAULT_MODAL_MODEL
+    };
+  }
+  if (deepseekKey) {
+    return {
+      configured: true,
+      mode: "deepseek",
+      baseUrl: "https://api.deepseek.com/v1",
+      chatUrl: DEFAULT_DEEPSEEK_CHAT_URL,
+      modelsUrl: "https://api.deepseek.com/v1/models",
+      apiKey: deepseekKey,
+      model: explicitModel || (typeof env?.DEEPSEEK_MODEL === "string" && env.DEEPSEEK_MODEL.trim()) || DEFAULT_DEEPSEEK_MODEL
+    };
+  }
+  return {
+    configured: false,
+    mode: "none",
+    baseUrl: "",
+    chatUrl: "",
+    modelsUrl: "",
+    apiKey: "",
+    model: explicitModel || DEFAULT_MODAL_MODEL
+  };
+}
+
+function buildProviderHealthSnapshot(env) {
+  const workersConfigured = Boolean(env?.AI);
+  const geminiConfigured = Boolean(typeof env?.GEMINI_API_KEY === "string" && env.GEMINI_API_KEY.trim());
+  const openaiConfigured = Boolean(typeof env?.OPENAI_API_KEY === "string" && env.OPENAI_API_KEY.trim());
+  const modalCfg = resolveModalConfig(env);
+  const defs = [
+    ["workers_ai", workersConfigured, env?.CF_AI_MODEL || DEFAULT_CF_AI_MODEL],
+    ["modal", modalCfg.configured, modalCfg.model],
+    ["gemini", geminiConfigured, isValidGeminiChatModelId(env?.GEMINI_MODEL) ? env.GEMINI_MODEL.trim() : DEFAULT_GEMINI_MODEL],
+    ["openai", openaiConfigured, env?.OPENAI_MODEL || "gpt-4o-mini"]
+  ];
+  const now = Date.now();
+  const out = {};
+  for (const [key, configured, defaultModel] of defs) {
+    isProviderInCooldown(env, key);
+    const rec = getOrCreateProviderHealth(env, key);
+    const derivedStatus = !configured
+      ? "disabled"
+      : (rec.status === "uninitialized" ? "configured" : rec.status);
+    out[key] = {
+      provider: key,
+      configured,
+      status: derivedStatus,
+      model: rec.model || defaultModel,
+      lastSuccessAt: rec.lastSuccessAt,
+      lastErrorAt: rec.lastErrorAt,
+      lastErrorCode: rec.lastErrorCode,
+      lastErrorMessage: rec.lastErrorMessage,
+      cooldownUntil: rec.cooldownUntil && rec.cooldownUntil > now ? new Date(rec.cooldownUntil).toISOString() : null,
+      cooldownRemainingMs: rec.cooldownUntil && rec.cooldownUntil > now ? rec.cooldownUntil - now : 0
+    };
+  }
+  return out;
+}
 
 function isValidGeminiChatModelId(model) {
   if (typeof model !== "string") return false;
@@ -247,6 +435,7 @@ function redactLogValue(val) {
       .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
       .replace(/\bAIza[0-9A-Za-z_-]{12,}/g, "[REDACTED_KEY]")
       .replace(/\bsk-[A-Za-z0-9_-]{10,}/g, "[REDACTED_KEY]")
+      .replace(/\b(?:ak|as)-[A-Za-z0-9_-]{10,}/g, "[REDACTED_KEY]")
       .replace(/\bghp_[0-9A-Za-z]{12,}/g, "[REDACTED_KEY]");
   }
   if (Array.isArray(val)) return val.map(redactLogValue);
@@ -611,13 +800,14 @@ function buildSystemPrompt(language, toolsJson, screenContext, extraContext = {}
 }
 
 class ProviderError extends Error {
-  constructor(provider, message, httpStatus = 502, errorType = "server", retryable = true) {
+  constructor(provider, message, httpStatus = 502, errorType = "server", retryable = true, normalizedError = "NETWORK_ERROR") {
     super(message);
     this.name = "ProviderError";
     this.provider = provider;
     this.httpStatus = httpStatus;
     this.errorType = errorType;
     this.retryable = retryable;
+    this.normalizedError = normalizedError;
   }
 }
 
@@ -625,18 +815,24 @@ function classifyUpstreamFailure(provider, status, message, err = null) {
   const rawMsg = String(message || err?.message || `${provider} upstream error`).trim();
   const lower = rawMsg.toLowerCase();
   if (err?.name === "TimeoutError" || err?.name === "AbortError" || status === 504 || lower.includes("timeout") || lower.includes("timed out")) {
-    return new ProviderError(provider, `${provider} request timed out`, 504, "timeout", true);
+    return new ProviderError(provider, `${provider} request timed out`, 504, "timeout", true, "TIMEOUT");
   }
   if (status === 401 || status === 403 || lower.includes("api key") || lower.includes("unauthorized") || lower.includes("invalid_api_key") || lower.includes("authentication")) {
-    return new ProviderError(provider, rawMsg, status === 403 ? 403 : 401, "auth", false);
+    return new ProviderError(provider, rawMsg, status === 403 ? 403 : 401, "auth", false, "AUTHENTICATION_FAILED");
   }
-  if (status === 429 || lower.includes("quota") || lower.includes("rate limit") || lower.includes("insufficient_quota") || lower.includes("billing")) {
-    return new ProviderError(provider, rawMsg, 429, "quota", true);
+  if (lower.includes("insufficient_quota") || lower.includes("quota") || lower.includes("billing") || lower.includes("credit balance") || lower.includes("resource_exhausted")) {
+    return new ProviderError(provider, rawMsg, 429, "quota", false, "QUOTA_EXHAUSTED");
   }
-  if (status === 404 || lower.includes("model") && (lower.includes("not found") || lower.includes("deprecated") || lower.includes("does not exist"))) {
-    return new ProviderError(provider, rawMsg, 422, "model", true);
+  if (status === 429 || lower.includes("rate limit") || lower.includes("too many requests")) {
+    return new ProviderError(provider, rawMsg, 429, "quota", true, "RATE_LIMITED");
   }
-  return new ProviderError(provider, rawMsg, status >= 400 ? status : 502, "server", true);
+  if (status === 404 || (lower.includes("model") && (lower.includes("not found") || lower.includes("deprecated") || lower.includes("does not exist")))) {
+    return new ProviderError(provider, rawMsg, 422, "model", false, "MODEL_UNAVAILABLE");
+  }
+  if (lower.includes("empty output") || lower.includes("empty response") || lower.includes("invalid json")) {
+    return new ProviderError(provider, rawMsg, 502, "server", true, "INVALID_RESPONSE");
+  }
+  return new ProviderError(provider, rawMsg, status >= 400 ? status : 502, "server", true, "NETWORK_ERROR");
 }
 
 function deduplicateTrailingUserMessage(history, latestMessage) {
@@ -735,8 +931,47 @@ function stripWavHeaderAndInspect(base64Str, reportedMime = "") {
   };
 }
 
+async function runWorkersAI(env, messages, options = {}) {
+  if (!env?.AI) {
+    throw new ProviderError(
+      "cloudflare-ai",
+      "Workers AI binding AI is not configured.",
+      503,
+      "configuration",
+      false,
+      "PROVIDER_DISABLED"
+    );
+  }
+  const model = options.model || env.CF_AI_MODEL || DEFAULT_CF_AI_MODEL;
+  const maxTokens = options.maxTokens ?? 750;
+  const temperature = options.temperature ?? 0.45;
+  try {
+    const res = await env.AI.run(model, {
+      messages,
+      max_tokens: maxTokens,
+      temperature
+    });
+    const text = typeof res?.response === "string"
+      ? res.response
+      : (typeof res === "string" ? res : JSON.stringify(res || {}));
+    if (!text.trim() || text.trim() === "{}") {
+      throw new ProviderError(
+        "cloudflare-ai",
+        "Workers AI returned an empty response",
+        502,
+        "server",
+        true,
+        "INVALID_RESPONSE"
+      );
+    }
+    return { model, rawText: text.trim() };
+  } catch (err) {
+    if (err instanceof ProviderError) throw err;
+    throw classifyUpstreamFailure("cloudflare-ai", 502, err?.message, err);
+  }
+}
+
 async function callWorkersAI(env, message, history, language, toolsJson, screenContext, extraContext = {}) {
-  const model = env.CF_AI_MODEL || "@cf/meta/llama-3.1-8b-instruct";
   const dedupedHistory = deduplicateTrailingUserMessage(history, message);
   const messages = [
     { role: "system", content: buildSystemPrompt(language, toolsJson, screenContext, extraContext) },
@@ -746,21 +981,96 @@ async function callWorkersAI(env, message, history, language, toolsJson, screenC
     })),
     { role: "user", content: message }
   ];
-  try {
-    const res = await env.AI.run(model, {
-      messages,
-      max_tokens: 750,
-      temperature: 0.45
-    });
-    const text = typeof res?.response === "string" ? res.response : JSON.stringify(res || {});
-    if (!text.trim()) {
-      throw new ProviderError("cloudflare-ai", "Workers AI returned an empty response", 502, "server", true);
-    }
-    return { provider: `cloudflare-ai:${model}`, rawText: text.trim() };
-  } catch (err) {
-    if (err instanceof ProviderError) throw err;
-    throw classifyUpstreamFailure("cloudflare-ai", 502, err?.message, err);
+  const { model, rawText } = await runWorkersAI(env, messages, { maxTokens: 750, temperature: 0.45 });
+  return { provider: `cloudflare-ai:${model}`, model, rawText };
+}
+
+async function resolveModalServedModel(env, cfg) {
+  if (!cfg.configured || !cfg.modelsUrl) return cfg.model;
+  if (typeof env?.MODAL_MODEL === "string" && env.MODAL_MODEL.trim()) {
+    return env.MODAL_MODEL.trim();
   }
+  try {
+    const headers = cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {};
+    const res = await fetch(cfg.modelsUrl, {
+      method: "GET",
+      signal: AbortSignal.timeout(4000),
+      headers
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      const firstId = Array.isArray(data?.data) ? String(data.data[0]?.id || "").trim() : "";
+      if (firstId) return firstId;
+    }
+  } catch {
+    // Fall back silently to configured/default model ID
+  }
+  return cfg.model;
+}
+
+async function callModalOpenAICompatible(env, message, history, language, toolsJson, screenContext, requestedModel = "", extraContext = {}) {
+  const cfg = resolveModalConfig(env);
+  if (!cfg.configured) {
+    throw new ProviderError(
+      "modal",
+      "Modal/DeepSeek endpoint is not configured.",
+      503,
+      "configuration",
+      false,
+      "PROVIDER_DISABLED"
+    );
+  }
+  const model = (typeof requestedModel === "string" && requestedModel.trim())
+    ? requestedModel.trim()
+    : await resolveModalServedModel(env, cfg);
+  const dedupedHistory = deduplicateTrailingUserMessage(history, message);
+  const messages = [
+    { role: "system", content: buildSystemPrompt(language, toolsJson, screenContext, extraContext) },
+    ...dedupedHistory.map((h) => ({
+      role: h.role === "model" ? "assistant" : h.role,
+      content: h.content
+    })),
+    { role: "user", content: message }
+  ];
+  const headers = { "Content-Type": "application/json" };
+  if (cfg.apiKey) {
+    headers.Authorization = `Bearer ${cfg.apiKey}`;
+  }
+  let response;
+  try {
+    response = await fetch(cfg.chatUrl, {
+      method: "POST",
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      headers,
+      body: JSON.stringify({
+        model,
+        messages,
+        max_tokens: 750,
+        temperature: 0.45
+      })
+    });
+  } catch (err) {
+    throw classifyUpstreamFailure(cfg.mode, 504, err?.message, err);
+  }
+  const raw = await response.text();
+  let parsed = {};
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    parsed = {};
+  }
+  if (!response.ok) {
+    throw classifyUpstreamFailure(cfg.mode, response.status, parsed?.error?.message || `${cfg.mode} HTTP ${response.status}`);
+  }
+  const choiceText = parsed?.choices?.[0]?.message?.content
+    || parsed?.choices?.[0]?.text
+    || parsed?.output_text
+    || "";
+  const cleanText = String(choiceText).trim();
+  if (!cleanText) {
+    throw new ProviderError(cfg.mode, `${cfg.mode} returned an empty output`, 502, "server", true, "INVALID_RESPONSE");
+  }
+  return { provider: `${cfg.mode}:${model}`, model, rawText: cleanText };
 }
 
 async function callOpenAI(env, message, history, language, toolsJson, screenContext, extraContext = {}) {
@@ -1140,24 +1450,46 @@ async function synthesizeResearchReport(env, query, mode, language, citations) {
     }
   }
 
-  if (env.AI) {
-    const model = env.CF_AI_MODEL || "@cf/meta/llama-3.1-8b-instruct";
-    const res = await env.AI.run(model, {
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userPrompt }
-      ],
-      max_tokens: 850,
-      temperature: 0.35
-    });
-    const rawText = typeof res?.response === "string" ? res.response : "{}";
-    let parsed = {};
+  const modalCfg = resolveModalConfig(env);
+  if (modalCfg.configured) {
     try {
-      parsed = JSON.parse(extractJsonObjectText(rawText));
-    } catch {
-      parsed = { executiveSummary: rawText.slice(0, 600), detailedFindings: rawText };
+      const modalRes = await callModalOpenAICompatible(
+        env,
+        userPrompt,
+        [],
+        language,
+        "[]",
+        "",
+        modalCfg.model,
+        { personality: systemPrompt }
+      );
+      const parsed = JSON.parse(extractJsonObjectText(modalRes.rawText || "{}"));
+      return { provider: modalRes.provider, ...parsed };
+    } catch (err) {
+      logStructured("warn", "modal_research_failed", { message: err?.message || "unknown" });
     }
-    return { provider: `cloudflare-ai:${model}`, ...parsed };
+  }
+
+  if (env.AI) {
+    try {
+      const { model, rawText } = await runWorkersAI(
+        env,
+        [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt }
+        ],
+        { maxTokens: 850, temperature: 0.35 }
+      );
+      let parsed = {};
+      try {
+        parsed = JSON.parse(extractJsonObjectText(rawText));
+      } catch {
+        parsed = { executiveSummary: rawText.slice(0, 600), detailedFindings: rawText };
+      }
+      return { provider: `cloudflare-ai:${model}`, ...parsed };
+    } catch (err) {
+      logStructured("warn", "workersai_research_failed", { message: err?.message || "unknown" });
+    }
   }
 
   return {
@@ -1167,7 +1499,7 @@ async function synthesizeResearchReport(env, query, mode, language, citations) {
       : `No external synthesis AI key is configured on the Worker for "${query}".`,
     detailedFindings: citations.map((c) => `• ${c.title}: ${c.snippet}`).join("\n"),
     contradictions: "",
-    limitations: "Configure GEMINI_API_KEY, OPENAI_API_KEY, or [ai] binding on the Worker for full narrative synthesis.",
+    limitations: "Configure GEMINI_API_KEY, OPENAI_API_KEY, MODAL_API_URL, or [ai] binding on the Worker for full narrative synthesis.",
     recommendations: "Review the cited primary sources below."
   };
 }
@@ -1400,27 +1732,30 @@ async function runLiveConnectivityProbe(env) {
   const probeWorkersAi = async () => {
     const started = Date.now();
     if (!env?.AI) {
-      return { configured: false, ok: false, verified: false, model: workersModel, latencyMs: 0, errorType: "configuration", error: "Workers AI binding AI is not configured" };
+      return { configured: false, ok: false, verified: false, model: workersModel, latencyMs: 0, errorType: "configuration", normalizedError: "PROVIDER_DISABLED", error: "Workers AI binding AI is not configured" };
     }
     try {
-      const res = await env.AI.run(workersModel, {
-        messages: [{ role: "user", content: "Reply with OK" }],
-        max_tokens: 12,
-        temperature: 0.1
-      });
-      const text = typeof res?.response === "string" ? res.response : JSON.stringify(res || {});
-      const ok = Boolean(String(text).trim());
+      const { model } = await runWorkersAI(
+        env,
+        [{ role: "user", content: "Reply with OK" }],
+        { model: workersModel, maxTokens: 12, temperature: 0.1 }
+      );
+      recordProviderSuccess(env, "workers_ai", model);
       return {
         configured: true,
-        ok,
-        verified: ok,
-        model: workersModel,
+        ok: true,
+        verified: true,
+        model,
         latencyMs: Date.now() - started,
-        errorType: ok ? null : "empty_response",
-        error: ok ? null : "Workers AI returned empty response"
+        errorType: null,
+        normalizedError: null,
+        error: null
       };
     } catch (err) {
-      const classified = classifyUpstreamFailure("cloudflare-ai", 502, err?.message, err);
+      const classified = err instanceof ProviderError
+        ? err
+        : classifyUpstreamFailure("cloudflare-ai", 502, err?.message, err);
+      recordProviderFailure(env, "workers_ai", classified, workersModel);
       return {
         configured: true,
         ok: false,
@@ -1428,29 +1763,119 @@ async function runLiveConnectivityProbe(env) {
         model: workersModel,
         latencyMs: Date.now() - started,
         errorType: classified.errorType,
+        normalizedError: classified.normalizedError,
         error: String(redactLogValue(classified.message)).slice(0, 220)
       };
     }
   };
 
-  const [d1, kv, gemini, openai, workers_ai] = await Promise.all([
+  const probeModal = async () => {
+    const started = Date.now();
+    const cfg = resolveModalConfig(env);
+    if (!cfg.configured) {
+      return { configured: false, ok: false, verified: false, model: cfg.model, latencyMs: 0, errorType: "configuration", normalizedError: "PROVIDER_DISABLED", error: "MODAL_API_URL is not configured" };
+    }
+    try {
+      const headers = { "Content-Type": "application/json" };
+      if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+      const model = await resolveModalServedModel(env, cfg);
+      const res = await fetch(cfg.chatUrl, {
+        method: "POST",
+        signal: AbortSignal.timeout(probeTimeoutMs),
+        headers,
+        body: JSON.stringify({
+          model,
+          messages: [{ role: "user", content: "Reply with OK" }],
+          max_tokens: 12,
+          temperature: 0.1
+        })
+      });
+      const raw = await res.text();
+      let parsed = {};
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parsed = {};
+      }
+      if (!res.ok) {
+        const classified = classifyUpstreamFailure(cfg.mode, res.status, parsed?.error?.message || `${cfg.mode} HTTP ${res.status}`);
+        recordProviderFailure(env, "modal", classified, model);
+        return {
+          configured: true,
+          ok: false,
+          verified: false,
+          status: res.status,
+          model,
+          latencyMs: Date.now() - started,
+          errorType: classified.errorType,
+          normalizedError: classified.normalizedError,
+          error: String(redactLogValue(classified.message)).slice(0, 220)
+        };
+      }
+      const text = String(parsed?.choices?.[0]?.message?.content || parsed?.choices?.[0]?.text || "").trim();
+      const ok = Boolean(text);
+      if (ok) {
+        recordProviderSuccess(env, "modal", model);
+      } else {
+        recordProviderFailure(env, "modal", new ProviderError(cfg.mode, "Modal returned empty response", 502, "server", true, "INVALID_RESPONSE"), model);
+      }
+      return {
+        configured: true,
+        ok,
+        verified: ok,
+        status: res.status,
+        model,
+        latencyMs: Date.now() - started,
+        errorType: ok ? null : "empty_response",
+        normalizedError: ok ? null : "INVALID_RESPONSE",
+        error: ok ? null : `${cfg.mode} returned empty output`
+      };
+    } catch (err) {
+      const classified = classifyUpstreamFailure(cfg.mode, 504, err?.message, err);
+      recordProviderFailure(env, "modal", classified, cfg.model);
+      return {
+        configured: true,
+        ok: false,
+        verified: false,
+        status: classified.httpStatus,
+        model: cfg.model,
+        latencyMs: Date.now() - started,
+        errorType: classified.errorType,
+        normalizedError: classified.normalizedError,
+        error: String(redactLogValue(classified.message)).slice(0, 220)
+      };
+    }
+  };
+
+  const [d1, kv, gemini, openai, workers_ai, modal] = await Promise.all([
     probeD1(),
     probeKv(),
-    probeGemini(),
-    probeOpenAI(),
-    probeWorkersAi()
+    probeGemini().then((r) => {
+      if (r.ok) recordProviderSuccess(env, "gemini", r.model);
+      else if (r.configured) recordProviderFailure(env, "gemini", new ProviderError("gemini", r.error, r.status || 502, r.errorType || "server", false, r.errorType === "auth" ? "AUTHENTICATION_FAILED" : r.errorType === "quota" ? "QUOTA_EXHAUSTED" : r.errorType === "timeout" ? "TIMEOUT" : "NETWORK_ERROR"), r.model);
+      return r;
+    }),
+    probeOpenAI().then((r) => {
+      if (r.ok) recordProviderSuccess(env, "openai", r.model);
+      else if (r.configured) recordProviderFailure(env, "openai", new ProviderError("openai", r.error, r.status || 502, r.errorType || "server", false, r.errorType === "auth" ? "AUTHENTICATION_FAILED" : r.errorType === "quota" ? "QUOTA_EXHAUSTED" : r.errorType === "timeout" ? "TIMEOUT" : "NETWORK_ERROR"), r.model);
+      return r;
+    }),
+    probeWorkersAi(),
+    probeModal()
   ]);
 
   return {
     checkedAt: new Date().toISOString(),
-    overallOk: Boolean(gemini.ok || openai.ok || workers_ai.ok),
+    overallOk: Boolean(gemini.ok || openai.ok || workers_ai.ok || modal.ok),
     d1,
     kv,
     providers: {
       gemini,
       openai,
-      workers_ai
-    }
+      workers_ai,
+      ...(modal.configured ? { modal } : {})
+    },
+    providerHealth: buildProviderHealthSnapshot(env)
   };
 }
 
@@ -1470,10 +1895,12 @@ export default {
       const workersAiConfigured = Boolean(env?.AI);
       const geminiConfigured = Boolean(typeof env?.GEMINI_API_KEY === "string" && env.GEMINI_API_KEY.trim());
       const openaiConfigured = Boolean(typeof env?.OPENAI_API_KEY === "string" && env.OPENAI_API_KEY.trim());
+      const modalCfg = resolveModalConfig(env);
       const availableProviders = [
         ...(geminiConfigured ? ["gemini"] : []),
         ...(openaiConfigured ? ["openai"] : []),
-        ...(workersAiConfigured ? ["workers_ai"] : [])
+        ...(workersAiConfigured ? ["workers_ai"] : []),
+        ...(modalCfg.configured ? ["modal"] : [])
       ];
       const ttsModel = env?.GEMINI_TTS_MODEL || DEFAULT_GEMINI_TTS_MODEL;
       return respond({
@@ -1485,10 +1912,11 @@ export default {
         workerUrl: WORKER_BASE_URL,
         authConfigured,
         devMode: !authConfigured && devMode,
-        aiConfigured: workersAiConfigured || geminiConfigured || openaiConfigured,
+        aiConfigured: workersAiConfigured || geminiConfigured || openaiConfigured || modalCfg.configured,
         workersAiConfigured,
         geminiConfigured,
         openaiConfigured,
+        modalConfigured: modalCfg.configured,
         availableProviders,
         d1Configured: Boolean(env?.DB),
         kvConfigured: Boolean(env?.ULTRA_KV),
@@ -1501,6 +1929,7 @@ export default {
           workersAi: workersAiConfigured,
           openai: openaiConfigured,
           gemini: geminiConfigured,
+          modal: modalCfg.configured,
           whisper: workersAiConfigured || geminiConfigured,
           neuralTts: geminiConfigured || openaiConfigured
         }
@@ -1509,26 +1938,32 @@ export default {
 
     const auth = authorizeRequest(request, env, url);
     if (!auth.authorized) {
-      return respond({ ok: false, errorType: "auth", error: auth.error }, auth.status || 401);
+      return respond({ ok: false, errorType: "auth", normalizedError: "AUTHENTICATION_FAILED", error: auth.error }, auth.status || 401);
     }
 
     const firebaseCheck = await evaluateFirebaseHeaders(request, env);
     if (!firebaseCheck.ok) {
-      return respond({ ok: false, errorType: "auth", error: firebaseCheck.error }, firebaseCheck.status || 401);
+      return respond({ ok: false, errorType: "auth", normalizedError: "AUTHENTICATION_FAILED", error: firebaseCheck.error }, firebaseCheck.status || 401);
     }
 
     if ((pathname === "/api/status" || pathname === "/api/diagnostics") && (request.method === "GET" || request.method === "POST")) {
+      if (url.searchParams.get("reset") === "true") {
+        resetProviderHealth(env);
+      }
       const workersAiConfigured = Boolean(env?.AI);
       const geminiConfigured = Boolean(typeof env?.GEMINI_API_KEY === "string" && env.GEMINI_API_KEY.trim());
       const openaiConfigured = Boolean(typeof env?.OPENAI_API_KEY === "string" && env.OPENAI_API_KEY.trim());
+      const modalCfg = resolveModalConfig(env);
       const availableProviders = [
         ...(geminiConfigured ? ["gemini"] : []),
         ...(openaiConfigured ? ["openai"] : []),
-        ...(workersAiConfigured ? ["workers_ai"] : [])
+        ...(workersAiConfigured ? ["workers_ai"] : []),
+        ...(modalCfg.configured ? ["modal"] : [])
       ];
       const firebaseProjectConfigured = Boolean(typeof env?.FIREBASE_PROJECT_ID === "string" && env.FIREBASE_PROJECT_ID.trim());
       const shouldProbe = pathname === "/api/diagnostics" || url.searchParams.get("probe") === "true";
       const probe = shouldProbe ? await runLiveConnectivityProbe(env) : undefined;
+      const providerHealth = probe?.providerHealth || buildProviderHealthSnapshot(env);
       return respond({
         ok: true,
         status: "online",
@@ -1540,6 +1975,7 @@ export default {
         firebaseAuth: firebaseCheck.meta,
         defaultProvider: env?.DEFAULT_PROVIDER || "auto",
         availableProviders,
+        providerHealth,
         models: {
           geminiDefault: env?.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
           geminiAllowed: Array.from(ALLOWED_GEMINI_CHAT_MODELS),
@@ -1547,7 +1983,8 @@ export default {
           geminiTts: env?.GEMINI_TTS_MODEL || DEFAULT_GEMINI_TTS_MODEL,
           openaiDefault: env?.OPENAI_MODEL || "gpt-4o-mini",
           openaiTts: env?.OPENAI_TTS_MODEL || "tts-1",
-          cloudflareDefault: env?.CF_AI_MODEL || "@cf/meta/llama-3.1-8b-instruct"
+          cloudflareDefault: env?.CF_AI_MODEL || DEFAULT_CF_AI_MODEL,
+          modalDefault: modalCfg.model
         },
         bindings: {
           workersAi: workersAiConfigured,
@@ -1556,7 +1993,8 @@ export default {
           firebaseProjectConfigured,
           cloudMemoryReady: Boolean(env?.DB && firebaseProjectConfigured),
           geminiConfigured,
-          openaiConfigured
+          openaiConfigured,
+          modalConfigured: modalCfg.configured
         },
         ...(probe ? { probe } : {}),
         toolCount: Object.keys(TOOL_SCHEMAS).length,
@@ -1652,13 +2090,17 @@ export default {
         "gemini",
         "workers_ai",
         "cloudflare",
-        "openai"
+        "openai",
+        "modal",
+        "deepseek",
+        "openai_compatible"
       ];
 
       if (!allowedProviders.includes(requestedProvider)) {
         return respond({
           ok: false,
           errorType: "validation",
+          normalizedError: "PROVIDER_DISABLED",
           error: "Unsupported AI provider.",
           requestedProvider
         }, 400, rateHeaders);
@@ -1691,10 +2133,15 @@ export default {
 
       const startedAt = Date.now();
       const attemptedProviders = [];
+      const providerHealthKey = (p) => (p === "cloudflare" ? "workers_ai" : ((p === "deepseek" || p === "openai_compatible") ? "modal" : p));
 
       async function runSelectedProvider(provider) {
-        const normalizedAttempt = (provider === "workers_ai" || provider === "cloudflare") ? "workersai" : provider;
-        attemptedProviders.push(normalizedAttempt);
+        const normalizedAttempt = (provider === "workers_ai" || provider === "cloudflare")
+          ? "workersai"
+          : ((provider === "deepseek" || provider === "openai_compatible") ? "modal" : provider);
+        if (!attemptedProviders.includes(normalizedAttempt)) {
+          attemptedProviders.push(normalizedAttempt);
+        }
 
         if (provider === "gemini") {
           if (!env.GEMINI_API_KEY) {
@@ -1703,7 +2150,8 @@ export default {
               "GEMINI_API_KEY is not configured.",
               503,
               "configuration",
-              false
+              false,
+              "PROVIDER_DISABLED"
             );
           }
 
@@ -1717,6 +2165,7 @@ export default {
             requestedModel,
             extraContext
           );
+          recordProviderSuccess(env, "gemini", res.provider);
           return { ...res, usedProvider: "gemini" };
         }
 
@@ -1727,7 +2176,8 @@ export default {
               "Workers AI binding AI is not configured.",
               503,
               "configuration",
-              false
+              false,
+              "PROVIDER_DISABLED"
             );
           }
 
@@ -1740,7 +2190,34 @@ export default {
             screenContext,
             extraContext
           );
+          recordProviderSuccess(env, "workers_ai", res.model);
           return { ...res, usedProvider: "workersai" };
+        }
+
+        if (provider === "modal" || provider === "deepseek" || provider === "openai_compatible") {
+          const modalCfg = resolveModalConfig(env);
+          if (!modalCfg.configured) {
+            throw new ProviderError(
+              "modal",
+              "Modal/DeepSeek endpoint is not configured.",
+              503,
+              "configuration",
+              false,
+              "PROVIDER_DISABLED"
+            );
+          }
+          const res = await callModalOpenAICompatible(
+            env,
+            message,
+            history,
+            language,
+            toolsJson,
+            screenContext,
+            requestedModel,
+            extraContext
+          );
+          recordProviderSuccess(env, "modal", res.model);
+          return { ...res, usedProvider: "modal" };
         }
 
         if (provider === "openai") {
@@ -1750,7 +2227,8 @@ export default {
               "OPENAI_API_KEY is not configured.",
               503,
               "configuration",
-              false
+              false,
+              "PROVIDER_DISABLED"
             );
           }
 
@@ -1763,6 +2241,7 @@ export default {
             screenContext,
             extraContext
           );
+          recordProviderSuccess(env, "openai", res.provider);
           return { ...res, usedProvider: "openai" };
         }
 
@@ -1771,54 +2250,101 @@ export default {
           "Unsupported provider.",
           400,
           "configuration",
-          false
+          false,
+          "PROVIDER_DISABLED"
         );
       }
 
       let result = null;
       let lastError = null;
 
-      const fallbackPool = [
-        ...(env.GEMINI_API_KEY ? ["gemini"] : []),
-        ...(env.AI ? ["workers_ai"] : []),
-        ...(env.OPENAI_API_KEY ? ["openai"] : [])
-      ];
+      const modalCfg = resolveModalConfig(env);
+      const freeFirst = Boolean(body.freeFirst);
+      const defaultPool = freeFirst
+        ? [
+            ...(env.AI ? ["workers_ai"] : []),
+            ...(modalCfg.configured ? ["modal"] : []),
+            ...(env.GEMINI_API_KEY ? ["gemini"] : []),
+            ...(env.OPENAI_API_KEY ? ["openai"] : [])
+          ]
+        : [
+            ...(env.GEMINI_API_KEY ? ["gemini"] : []),
+            ...(env.AI ? ["workers_ai"] : []),
+            ...(modalCfg.configured ? ["modal"] : []),
+            ...(env.OPENAI_API_KEY ? ["openai"] : [])
+          ];
+      const requestedPriority = Array.isArray(body.priority)
+        ? body.priority
+            .map((p) => String(p || "").trim().toLowerCase())
+            .filter((p) => ["gemini", "workers_ai", "cloudflare", "openai", "modal", "deepseek"].includes(p))
+        : [];
+      const fallbackPool = requestedPriority.length > 0
+        ? [
+            ...requestedPriority.filter((p) => defaultPool.includes(providerHealthKey(p))),
+            ...defaultPool.filter((p) => !requestedPriority.some((rp) => providerHealthKey(rp) === p))
+          ]
+        : defaultPool;
 
-      const providerOrder = requestedProvider === "auto"
+      const rawOrder = requestedProvider === "auto"
         ? fallbackPool
         : (allowFallback
-            ? [requestedProvider, ...fallbackPool.filter((p) => p !== requestedProvider && !(requestedProvider === "cloudflare" && p === "workers_ai"))]
+            ? [requestedProvider, ...fallbackPool.filter((p) => providerHealthKey(p) !== providerHealthKey(requestedProvider))]
             : [requestedProvider]);
+
+      // In auto mode, skip providers inside an active cooldown unless all providers are in cooldown.
+      const providerOrder = requestedProvider === "auto"
+        ? (() => {
+            const healthy = rawOrder.filter((p) => !isProviderInCooldown(env, providerHealthKey(p)));
+            return healthy.length > 0 ? healthy : rawOrder;
+          })()
+        : rawOrder;
 
       if (providerOrder.length === 0) {
         return respond({
           ok: false,
           errorType: "configuration",
+          normalizedError: "PROVIDER_DISABLED",
           requestedProvider,
           attemptedProviders,
-          error: "No AI provider is configured. Configure Gemini or Workers AI."
+          error: "No AI provider is configured. Configure Workers AI, Modal, Gemini, or OpenAI."
         }, 503, rateHeaders);
       }
 
       for (const provider of providerOrder) {
-        try {
-          result = await runSelectedProvider(provider);
-          if (result && result.rawText) {
-            break;
+        const healthKey = providerHealthKey(provider);
+        const maxAttempts = 2; // 1 retry max for transient network errors only
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          try {
+            result = await runSelectedProvider(provider);
+            if (result && result.rawText) {
+              break;
+            }
+          } catch (err) {
+            lastError = err;
+            const norm = err?.normalizedError || "NETWORK_ERROR";
+            recordProviderFailure(env, healthKey, err);
+            logStructured("warn", "voice_provider_failed", {
+              provider,
+              attempt,
+              errorType: err?.errorType || "provider",
+              normalizedError: norm,
+              message: String(err?.message || "Provider failed").slice(0, 250)
+            });
+            const shouldRetrySameProvider =
+              attempt < maxAttempts &&
+              norm === "NETWORK_ERROR" &&
+              (err?.httpStatus || 502) >= 500;
+            if (!shouldRetrySameProvider) {
+              break;
+            }
           }
-        } catch (err) {
-          lastError = err;
-
-          logStructured("warn", "voice_provider_failed", {
-            provider,
-            errorType: err?.errorType || "provider",
-            message: String(err?.message || "Provider failed").slice(0, 250)
-          });
-
-          // Explicit provider selection must not silently switch providers unless allowFallback is true.
-          if (requestedProvider !== "auto" && !allowFallback) {
-            break;
-          }
+        }
+        if (result && result.rawText) {
+          break;
+        }
+        // Explicit provider selection must not silently switch providers unless allowFallback is true.
+        if (requestedProvider !== "auto" && !allowFallback) {
+          break;
         }
       }
 
@@ -1830,6 +2356,7 @@ export default {
         return respond({
           ok: false,
           errorType: error.errorType || "provider",
+          normalizedError: error.normalizedError || "NETWORK_ERROR",
           provider: error.provider || "gateway",
           requestedProvider,
           attemptedProviders,
@@ -1846,6 +2373,7 @@ export default {
         return respond({
           ok: false,
           errorType: "empty_response",
+          normalizedError: "INVALID_RESPONSE",
           provider: result.provider,
           usedProvider: result.usedProvider,
           error: "AI provider returned an empty reply."

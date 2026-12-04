@@ -11,6 +11,8 @@ OPENAI_TTS_MODEL = "tts-1"
 GEMINI_MODEL = "gemini-3.8-flash"
 GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
 CF_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct"
+MODAL_API_URL = "https://apumsw1--ep-deepseek-v4-1-flash-1017-server.us-west.modal.direct"
+MODAL_MODEL = "deepseek-v4.1-flash"
 RATE_LIMIT_PER_MIN = "45"
 FIREBASE_PROJECT_ID = "gen-lang-client-0969619410"
 REQUIRE_FIREBASE_AUTH = "false"
@@ -35,6 +37,8 @@ id = "b0882d9581de4ae19cea30dd845ee767"
 #   npx wrangler secret put ULTRA_AUTH_TOKEN
 #   npx wrangler secret put GEMINI_API_KEY
 #   npx wrangler secret put OPENAI_API_KEY
+#   npx wrangler secret put MODAL_API_KEY
+#   npx wrangler secret put DEEPSEEK_API_KEY
 #
 # Optional strict Firebase enforcement flags:
 #   REQUIRE_FIREBASE_AUTH = "false" (NOTE: POST /api/memory ALWAYS requires verified Firebase Auth UID)

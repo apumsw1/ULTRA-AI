@@ -75,6 +75,11 @@ jobs:
             exit 1
           fi
 
+          if ! grep -q '^name = "ultra-ai-voice"$' wrangler.toml; then
+            echo "::error::wrangler.toml must target Worker name ultra-ai-voice."
+            exit 1
+          fi
+
           if grep -qE 'REPLACE_WITH_REAL_D1_DATABASE_ID|<your-d1-database-id>|<your-kv-namespace-id>' wrangler.toml; then
             echo "::error::wrangler.toml contains a placeholder D1 or KV ID."
             exit 1
@@ -99,20 +104,20 @@ jobs:
 
       - name: Validate Worker bundle (dry-run)
         if: github.event_name != 'pull_request' && steps.cf_auth.outputs.ready == 'true'
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          wranglerVersion: "3"
+          wranglerVersion: "4"
           command: deploy --dry-run
 
       - name: Deploy ultra-ai-voice via Wrangler
         if: github.event_name != 'pull_request' && steps.cf_auth.outputs.ready == 'true'
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          wranglerVersion: "3"
+          wranglerVersion: "4"
           command: deploy
 
       - name: Verify live Worker health endpoint

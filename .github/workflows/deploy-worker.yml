@@ -36,12 +36,23 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
+
+      - name: Install Worker npm packages (if any)
+        working-directory: .
+        shell: bash
+        run: |
+          if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund --no-package-lock
+          fi
 
       - name: Syntax check Worker source
+        working-directory: .
         run: npm run check
 
       - name: Run Worker unit tests
+        working-directory: .
         run: npm test
 
       - name: Verify Cloudflare credentials for deployment

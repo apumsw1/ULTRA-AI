@@ -75,6 +75,13 @@ jobs:
             exit 1
           fi
 
+          CF_TOKEN="$(printf '%s' "$CLOUDFLARE_API_TOKEN" | tr -d '\r\n' | xargs)"
+          CF_ACCOUNT="$(printf '%s' "$CLOUDFLARE_ACCOUNT_ID" | tr -d '\r\n' | xargs)"
+
+          if [[ ! "$CF_ACCOUNT" =~ ^[a-f0-9]{32}$ ]]; then
+            echo "::warning::CLOUDFLARE_ACCOUNT_ID does not match standard 32-char hex Cloudflare Account ID format."
+          fi
+
           if ! grep -q '^name = "ultra-ai-voice"$' wrangler.toml; then
             echo "::error::wrangler.toml must target Worker name ultra-ai-voice."
             exit 1
@@ -100,6 +107,18 @@ jobs:
             exit 1
           fi
 
+          RESP_FILE="$(mktemp)"
+          HTTP_CODE="$(curl -sS -o "$RESP_FILE" -w "%{http_code}" \
+            -H "Authorization: Bearer ${CF_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}/workers/services/ultra-ai-voice" || echo "000")"
+          if [[ "$HTTP_CODE" == "401" || "$HTTP_CODE" == "403" ]]; then
+            CF_ERR="$(node -e 'const fs=require("fs");try{const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));console.log((j.errors||[]).map(e=>`${e.code}:${e.message}`).join("; "));}catch{console.log("HTTP auth error");}' "$RESP_FILE")"
+            rm -f "$RESP_FILE"
+            echo "::error::Cloudflare API rejected access to Worker ultra-ai-voice (HTTP ${HTTP_CODE}: ${CF_ERR}). Check GitHub Secrets CLOUDFLARE_ACCOUNT_ID (must match the account owning ultraloader.workers.dev) and CLOUDFLARE_API_TOKEN permissions (Workers Scripts: Edit, Workers KV Storage: Edit, D1: Edit, Account Settings: Read, with no blocking IP filter)."
+            exit 1
+          fi
+          rm -f "$RESP_FILE"
+          echo "Cloudflare preflight HTTP ${HTTP_CODE} passed for service ultra-ai-voice."
           echo "ready=true" >> "$GITHUB_OUTPUT"
 
       - name: Validate Worker bundle (dry-run)
@@ -119,6 +138,17 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           wranglerVersion: "4"
           command: deploy
+
+      - name: Print sanitized Wrangler log on deployment failure
+        if: failure()
+        shell: bash
+        run: |
+          LOG_FILE="$(ls -t /home/runner/.config/.wrangler/logs/*.log 2>/dev/null | head -n 1 || true)"
+          if [[ -n "$LOG_FILE" && -f "$LOG_FILE" ]]; then
+            tail -n 60 "$LOG_FILE" | sed -E 's/(Bearer[[:space:]]+)[^"[:space:]]+/\1[REDACTED]/g'
+          else
+            echo "No Wrangler log file found."
+          fi
 
       - name: Verify live Worker health endpoint
         if: github.event_name != 'pull_request' && steps.cf_auth.outputs.ready == 'true'

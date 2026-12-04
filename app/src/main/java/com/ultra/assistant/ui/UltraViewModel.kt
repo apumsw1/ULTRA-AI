@@ -43,6 +43,12 @@ import com.ultra.assistant.data.NetworkMonitor
 import com.ultra.assistant.data.UltraSettings
 import com.ultra.assistant.data.UltraThemeStyle
 import com.ultra.assistant.data.VoiceGender
+import com.ultra.assistant.evolution.AutonomousDevelopmentManager
+import com.ultra.assistant.evolution.DiscoveryInsight
+import com.ultra.assistant.evolution.EvolutionBackgroundWorker
+import com.ultra.assistant.evolution.EvolutionCycleState
+import com.ultra.assistant.evolution.GitHubRepoStatus
+import com.ultra.assistant.evolution.LivingAgentState
 import com.ultra.assistant.firebase.CloudSyncRepository
 import com.ultra.assistant.firebase.SyncedMemory
 import com.ultra.assistant.firebase.authStateFlow
@@ -61,6 +67,8 @@ import com.ultra.assistant.memory.CloudMemorySyncStatus
 import com.ultra.assistant.memory.ConversationMessageEntity
 import com.ultra.assistant.memory.ConversationSessionEntity
 import com.ultra.assistant.memory.D1CloudMemoryClient
+import com.ultra.assistant.memory.DevelopmentMemoryEntity
+import com.ultra.assistant.memory.EvolutionHistoryEntity
 import com.ultra.assistant.memory.MemoryManager
 import com.ultra.assistant.memory.MemoryRecordEntity
 import com.ultra.assistant.permissions.PermissionAuditSnapshot
@@ -100,7 +108,8 @@ class UltraViewModel(
     private val localModelManager: LocalModelManager = UltraRuntime.localModelManager(appContext),
     private val modelDownloadManager: ModelDownloadManager = UltraRuntime.modelDownloadManager(appContext),
     private val localInferenceEngine: LocalInferenceEngine = UltraRuntime.localInferenceEngine(appContext),
-    private val ollamaClient: OllamaClient = UltraRuntime.ollamaClient()
+    private val ollamaClient: OllamaClient = UltraRuntime.ollamaClient(),
+    private val evolutionManager: AutonomousDevelopmentManager = UltraRuntime.autonomousDevelopmentManager(appContext)
 ) : ViewModel() {
 
     private val appController = AppController(appContext)
@@ -314,10 +323,22 @@ class UltraViewModel(
     private val _isTestingConnections = MutableStateFlow(false)
     val isTestingConnections: StateFlow<Boolean> = _isTestingConnections.asStateFlow()
 
+    // Autonomous Evolution Brain Flows
+    val evolutionCycleState: StateFlow<EvolutionCycleState> = evolutionManager.cycleState
+    val gitHubRepoStatus: StateFlow<GitHubRepoStatus> = evolutionManager.repoStatus
+    val evolutionLivingState: StateFlow<LivingAgentState?> = evolutionManager.livingState
+    val developmentMemories: StateFlow<List<DevelopmentMemoryEntity>> = evolutionManager.developmentMemoriesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+    val evolutionHistory: StateFlow<List<EvolutionHistoryEntity>> = evolutionManager.evolutionHistoryFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
     val registeredTools: List<UltraTool> = agentManager.toolRegistry.allTools()
 
     init {
         refreshSystemState()
+        if (settingsRepository.evolutionEnabled()) {
+            EvolutionBackgroundWorker.schedulePeriodic(appContext, settingsRepository.evolutionWifiOnly())
+        }
         viewModelScope.launch {
             var wasOnline = networkMonitor.isOnline.value
             networkMonitor.isOnline.collect { nowOnline ->
@@ -1210,6 +1231,86 @@ class UltraViewModel(
         _connectionTestResults.value = emptyList()
         agentManager.modelRouter.clearTransientDiagnostic()
         _statusBanner.value = "Cleared temporary provider cooldowns & errors."
+    }
+
+    fun runEvolutionCycleNow(proposeDraftPr: Boolean = false) {
+        viewModelScope.launch {
+            val result = evolutionManager.runEvolutionCycle(
+                proposeDraftPr = proposeDraftPr,
+                respectPowerGuards = false
+            )
+            _statusBanner.value = result.lastMessage
+        }
+    }
+
+    fun pauseEvolutionCycle() {
+        evolutionManager.pauseCycle()
+        _statusBanner.value = "Autonomous evolution paused — checkpoint saved."
+    }
+
+    fun resumeEvolutionCycle() {
+        viewModelScope.launch {
+            val result = evolutionManager.runEvolutionCycle(
+                proposeDraftPr = false,
+                respectPowerGuards = true
+            )
+            _statusBanner.value = result.lastMessage
+        }
+    }
+
+    fun cancelEvolutionCycle() {
+        evolutionManager.cancelCycle()
+        _statusBanner.value = "Autonomous evolution stopped."
+    }
+
+    fun refreshGitHubStatus() {
+        viewModelScope.launch {
+            val status = evolutionManager.refreshGitHubStatus()
+            _statusBanner.value = status.message
+        }
+    }
+
+    fun proposeDraftPrForDiscovery(insight: DiscoveryInsight) {
+        viewModelScope.launch {
+            val res = evolutionManager.proposeInsightAsDraftPr(insight)
+            _statusBanner.value = res.message
+            if (res.ok) {
+                evolutionManager.refreshGitHubStatus()
+            }
+        }
+    }
+
+    fun saveRuntimeGitHubToken(token: String) {
+        evolutionManager.saveRuntimeGitHubToken(token)
+        refreshGitHubStatus()
+        _statusBanner.value = "Encrypted GitHub PAT saved locally on device."
+    }
+
+    fun clearRuntimeGitHubToken() {
+        evolutionManager.clearRuntimeGitHubToken()
+        refreshGitHubStatus()
+        _statusBanner.value = "Cleared local GitHub PAT."
+    }
+
+    fun updateVoiceGreetingEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.updateSettings { it.copy(voiceGreetingEnabled = enabled) }
+        }
+    }
+
+    fun updateEvolutionConfig(enabled: Boolean, wifiOnly: Boolean, minBatteryPct: Int) {
+        viewModelScope.launch {
+            settingsRepository.updateSettings {
+                it.copy(
+                    evolutionEnabled = enabled,
+                    evolutionWifiOnly = wifiOnly,
+                    evolutionMinBatteryPct = minBatteryPct.coerceIn(10, 80)
+                )
+            }
+            if (enabled) {
+                EvolutionBackgroundWorker.schedulePeriodic(appContext, wifiOnly)
+            }
+        }
     }
 
     fun clearStatusBanner() {

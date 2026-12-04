@@ -42,9 +42,15 @@ class ProviderHealthManager(
                         ProviderHealthStatus.CONFIGURED
                     else -> existing.status
                 }
+                val updatedCircuit = when {
+                    !configured -> BrainCircuitState.CLOSED
+                    expired && existing.circuitState == BrainCircuitState.OPEN -> BrainCircuitState.HALF_OPEN
+                    else -> existing.circuitState
+                }
                 records[engine] = existing.copy(
                     configured = configured,
                     status = updatedStatus,
+                    circuitState = updatedCircuit,
                     activeModel = model.ifBlank { existing.activeModel },
                     cooldownUntilMs = if (expired || !configured) 0L else existing.cooldownUntilMs
                 )
@@ -67,13 +73,15 @@ class ProviderHealthManager(
             records[engineId] = prev.copy(
                 configured = true,
                 status = ProviderHealthStatus.AVAILABLE,
+                circuitState = BrainCircuitState.CLOSED,
                 activeModel = model.ifBlank { prev.activeModel },
                 lastSuccessMs = now,
                 lastErrorType = null,
                 lastErrorMessage = "",
                 cooldownUntilMs = 0L,
                 consecutiveFailures = 0,
-                latencyMs = latencyMs
+                latencyMs = latencyMs,
+                sessionCallCount = prev.sessionCallCount + 1
             )
             _activeEngine.value = engineId
             publishLocked()
@@ -89,22 +97,35 @@ class ProviderHealthManager(
         synchronized(lock) {
             val now = timeProvider()
             val prev = records[engineId] ?: ProviderHealthRecord(engineId = engineId)
+            val nextFailures = prev.consecutiveFailures + 1
             val status = when (errorType) {
                 BrainErrorType.QUOTA_EXHAUSTED, BrainErrorType.RATE_LIMITED -> ProviderHealthStatus.QUOTA_EXHAUSTED
                 BrainErrorType.AUTHENTICATION_FAILED -> ProviderHealthStatus.AUTHENTICATION_FAILED
                 BrainErrorType.PROVIDER_DISABLED -> ProviderHealthStatus.DISABLED
                 else -> ProviderHealthStatus.TEMPORARILY_UNAVAILABLE
             }
-            val cooldownUntil = if (errorType.cooldownMs > 0L) now + errorType.cooldownMs else 0L
+            val baseCooldown = errorType.cooldownMs
+            val scaledCooldown = if (baseCooldown > 0L) {
+                val factor = 1L shl (nextFailures - 1).coerceIn(0, 3)
+                (baseCooldown * factor).coerceAtMost(15 * 60_000L)
+            } else 0L
+            val openCircuit = errorType != BrainErrorType.PROVIDER_DISABLED &&
+                (errorType == BrainErrorType.QUOTA_EXHAUSTED ||
+                    errorType == BrainErrorType.AUTHENTICATION_FAILED ||
+                    errorType == BrainErrorType.RATE_LIMITED ||
+                    prev.circuitState == BrainCircuitState.HALF_OPEN ||
+                    nextFailures >= 2)
             records[engineId] = prev.copy(
                 status = status,
+                circuitState = if (openCircuit) BrainCircuitState.OPEN else BrainCircuitState.CLOSED,
                 configured = errorType != BrainErrorType.PROVIDER_DISABLED,
                 activeModel = model.ifBlank { prev.activeModel },
                 lastErrorMs = now,
                 lastErrorType = errorType,
                 lastErrorMessage = BrainErrorClassifier.redactSensitive(message),
-                cooldownUntilMs = cooldownUntil,
-                consecutiveFailures = prev.consecutiveFailures + 1
+                cooldownUntilMs = if (scaledCooldown > 0L) now + scaledCooldown else 0L,
+                consecutiveFailures = nextFailures,
+                sessionCallCount = prev.sessionCallCount + 1
             )
             publishLocked()
         }
@@ -118,6 +139,11 @@ class ProviderHealthManager(
             if (now >= rec.cooldownUntilMs) {
                 records[engineId] = rec.copy(
                     cooldownUntilMs = 0L,
+                    circuitState = if (rec.circuitState == BrainCircuitState.OPEN && rec.configured) {
+                        BrainCircuitState.HALF_OPEN
+                    } else {
+                        BrainCircuitState.CLOSED
+                    },
                     status = if (rec.configured) ProviderHealthStatus.CONFIGURED else ProviderHealthStatus.DISABLED
                 )
                 publishLocked()
@@ -140,13 +166,14 @@ class ProviderHealthManager(
                 val prev = records[engine] ?: continue
                 records[engine] = prev.copy(
                     status = if (prev.configured) ProviderHealthStatus.CONFIGURED else ProviderHealthStatus.DISABLED,
+                    circuitState = BrainCircuitState.CLOSED,
                     lastErrorType = null,
                     lastErrorMessage = "",
                     cooldownUntilMs = 0L,
                     consecutiveFailures = 0
                 )
             }
-            _lastRoutingNote.value = "Temporary provider errors & cooldowns cleared"
+            _lastRoutingNote.value = "Temporary provider errors, cooldowns & circuits cleared"
             publishLocked()
         }
     }

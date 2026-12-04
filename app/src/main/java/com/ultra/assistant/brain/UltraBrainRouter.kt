@@ -10,11 +10,14 @@ import com.ultra.assistant.localai.LocalInferenceEngine
 import com.ultra.assistant.localai.LocalModelCatalog
 import com.ultra.assistant.localai.OllamaClient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.random.Random
 
 data class ProviderConnectionTestResult(
     val engineId: BrainEngineId,
@@ -22,6 +25,12 @@ data class ProviderConnectionTestResult(
     val status: ProviderHealthStatus,
     val message: String,
     val latencyMs: Long
+)
+
+private data class CachedGatewayResponse(
+    val providerLabel: String,
+    val decision: ReasoningDecision,
+    val expiresAtMs: Long
 )
 
 class UltraBrainRouter(
@@ -34,6 +43,9 @@ class UltraBrainRouter(
     private val ruleFallbackEngine: RuleBasedFallbackEngine? = null,
     private val firebaseGeminiRunner: (suspend (model: String, timeoutMs: Long, prompt: String) -> Pair<String, ReasoningDecision>)? = null
 ) : AIEngine {
+
+    private val inflightRequests = ConcurrentHashMap<String, CompletableDeferred<Result<Pair<String, ReasoningDecision>>>>()
+    private val responseCache = ConcurrentHashMap<String, CachedGatewayResponse>()
 
     override suspend fun reasonAndPlan(
         userMessage: String,
@@ -72,88 +84,144 @@ class UltraBrainRouter(
             AiOperatingMode.AUTO -> networkMonitor?.checkCurrentConnectivity() ?: true
         }
 
-        val orderedEngines = resolveOrderedEngines(settings, isOnline)
-        val aiEngines = orderedEngines.filter { it != BrainEngineId.RULE_FALLBACK }
-        val allowRuleFallback = BrainEngineId.RULE_FALLBACK in orderedEngines && ruleFallbackEngine != null
-        val failureNotes = mutableListOf<String>()
+        val (taskType, complexity) = classifyTask(userMessage, isCompound, intent)
+        val cacheEligible = isCacheEligible(taskType, screenContext, isCompound, history)
+        val cacheKey = if (cacheEligible) buildCacheKey(userMessage, languageLabel, settings.aiProviderMode, settings.operatingMode) else ""
 
-        for (engine in aiEngines) {
-            if (healthManager.isInCooldown(engine)) {
-                val rec = healthManager.getRecord(engine)
-                failureNotes += "${engine.displayName}: cooldown (${rec.cooldownRemainingSec()}s)"
-                continue
+        if (cacheEligible) {
+            val cached = responseCache[cacheKey]
+            val now = System.currentTimeMillis()
+            if (cached != null && now < cached.expiresAtMs) {
+                return Result.success(cached.providerLabel to cached.decision)
+            } else if (cached != null) {
+                responseCache.remove(cacheKey)
             }
+        }
 
-            val startNs = System.nanoTime()
-            try {
-                val outcome = runWithBoundedRetry(engine, isOnline) {
-                    executeSingleEngine(
-                        engine = engine,
-                        settings = settings,
-                        userMessage = userMessage,
-                        history = history,
-                        memoryContext = memoryContext,
-                        toolCatalogJson = toolCatalogJson,
-                        screenContext = screenContext,
-                        languageLabel = languageLabel,
-                        personalityDirective = personalityDirective,
-                        awarenessContext = awarenessContext
+        val dedupKey = if (cacheEligible) cacheKey else ""
+        if (dedupKey.isNotEmpty()) {
+            val existing = inflightRequests[dedupKey]
+            if (existing != null) {
+                return existing.await()
+            }
+        }
+
+        val ownDeferred = if (dedupKey.isNotEmpty()) CompletableDeferred<Result<Pair<String, ReasoningDecision>>>() else null
+        if (ownDeferred != null) {
+            val racer = inflightRequests.putIfAbsent(dedupKey, ownDeferred)
+            if (racer != null) {
+                return racer.await()
+            }
+        }
+
+        try {
+            val compactMemory = compressContext(memoryContext, 900)
+            val compactScreen = compressContext(screenContext, 1200)
+            val compactHistory = trimHistoryToBudget(history, if (complexity == PromptComplexity.HIGH) 14 else 8)
+
+            val orderedEngines = resolveOrderedEngines(settings, isOnline, taskType, complexity)
+            val aiEngines = orderedEngines.filter { it != BrainEngineId.RULE_FALLBACK }
+            val allowRuleFallback = BrainEngineId.RULE_FALLBACK in orderedEngines && ruleFallbackEngine != null
+            val failureNotes = mutableListOf<String>()
+
+            for (engine in aiEngines) {
+                if (healthManager.isInCooldown(engine)) {
+                    val rec = healthManager.getRecord(engine)
+                    failureNotes += "${engine.displayName}: cooldown (${rec.cooldownRemainingSec()}s)"
+                    continue
+                }
+
+                val startNs = System.nanoTime()
+                try {
+                    val rawOutcome = runWithBoundedRetry(engine, isOnline) {
+                        executeSingleEngine(
+                            engine = engine,
+                            settings = settings,
+                            userMessage = userMessage,
+                            history = compactHistory,
+                            memoryContext = compactMemory,
+                            toolCatalogJson = toolCatalogJson,
+                            screenContext = compactScreen,
+                            languageLabel = languageLabel,
+                            personalityDirective = personalityDirective,
+                            awarenessContext = awarenessContext
+                        )
+                    }
+                    val verifiedOutcome = verifyDecisionOutput(rawOutcome)
+                    val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                    val modelUsed = resolveModelName(engine, settings)
+                    healthManager.recordSuccess(engine, modelUsed, latencyMs)
+                    val fallbackSuffix = if (failureNotes.isNotEmpty()) {
+                        " (after fallback from ${failureNotes.first().substringBefore(":")})"
+                    } else {
+                        ""
+                    }
+                    healthManager.setActiveEngine(
+                        engine,
+                        "Active: ${engine.displayName} [${taskType.label}/${complexity.label}]$fallbackSuffix"
                     )
+                    if (cacheEligible && verifiedOutcome.second.plannedTools.isEmpty()) {
+                        putCacheEntry(cacheKey, verifiedOutcome)
+                    }
+                    val okResult = Result.success(verifiedOutcome)
+                    ownDeferred?.complete(okResult)
+                    return okResult
+                } catch (ce: CancellationException) {
+                    if (ce !is TimeoutCancellationException) {
+                        ownDeferred?.cancel(ce)
+                        throw ce
+                    }
+                    val timeoutEx = BrainErrorClassifier.classifyThrowable(engine, ce)
+                    val modelUsed = resolveModelName(engine, settings)
+                    healthManager.recordFailure(engine, timeoutEx.errorType, timeoutEx.message, modelUsed)
+                    failureNotes += "${engine.displayName}: ${timeoutEx.message}"
+                    if (!settings.autoFallbackEnabled) break
+                } catch (be: BrainEngineException) {
+                    val modelUsed = resolveModelName(engine, settings)
+                    healthManager.recordFailure(engine, be.errorType, be.message, modelUsed)
+                    failureNotes += "${engine.displayName}: ${be.message}"
+                    if (!settings.autoFallbackEnabled) break
+                } catch (t: Throwable) {
+                    val classified = BrainErrorClassifier.classifyThrowable(engine, t)
+                    val modelUsed = resolveModelName(engine, settings)
+                    healthManager.recordFailure(engine, classified.errorType, classified.message, modelUsed)
+                    failureNotes += "${engine.displayName}: ${classified.message}"
+                    if (!settings.autoFallbackEnabled) break
                 }
-                val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-                val modelUsed = resolveModelName(engine, settings)
-                healthManager.recordSuccess(engine, modelUsed, latencyMs)
-                val fallbackSuffix = if (failureNotes.isNotEmpty()) {
-                    " (after fallback from ${failureNotes.first().substringBefore(":")})"
-                } else {
-                    ""
-                }
-                healthManager.setActiveEngine(engine, "Active: ${engine.displayName}$fallbackSuffix")
-                return Result.success(outcome)
-            } catch (ce: CancellationException) {
-                if (ce !is TimeoutCancellationException) throw ce
-                val timeoutEx = BrainErrorClassifier.classifyThrowable(engine, ce)
-                val modelUsed = resolveModelName(engine, settings)
-                healthManager.recordFailure(engine, timeoutEx.errorType, timeoutEx.message, modelUsed)
-                failureNotes += "${engine.displayName}: ${timeoutEx.message}"
-                if (!settings.autoFallbackEnabled) break
-            } catch (be: BrainEngineException) {
-                val modelUsed = resolveModelName(engine, settings)
-                healthManager.recordFailure(engine, be.errorType, be.message, modelUsed)
-                failureNotes += "${engine.displayName}: ${be.message}"
-                if (!settings.autoFallbackEnabled) break
-            } catch (t: Throwable) {
-                val classified = BrainErrorClassifier.classifyThrowable(engine, t)
-                val modelUsed = resolveModelName(engine, settings)
-                healthManager.recordFailure(engine, classified.errorType, classified.message, modelUsed)
-                failureNotes += "${engine.displayName}: ${classified.message}"
-                if (!settings.autoFallbackEnabled) break
+            }
+
+            if (allowRuleFallback && ruleFallbackEngine != null) {
+                val resolvedIntent = intent ?: IntentEngine().classify(userMessage)
+                val fallbackOutcome = ruleFallbackEngine.evaluate(
+                    userInput = userMessage,
+                    intent = resolvedIntent,
+                    isCompound = isCompound,
+                    priorErrors = failureNotes,
+                    languageLabel = languageLabel
+                )
+                healthManager.setActiveEngine(
+                    BrainEngineId.RULE_FALLBACK,
+                    if (failureNotes.isEmpty()) "Active: Rule-Based Fallback"
+                    else "Fallback: Rule-Based (${failureNotes.first()})"
+                )
+                val okFallback = Result.success(fallbackOutcome)
+                ownDeferred?.complete(okFallback)
+                return okFallback
+            }
+
+            val combinedError = BrainErrorClassifier.redactSensitive(
+                if (failureNotes.isEmpty()) "All enabled AI engines are unavailable or in cooldown."
+                else failureNotes.joinToString("; ")
+            )
+            healthManager.setActiveEngine(null, combinedError)
+            val errRes = Result.failure<Pair<String, ReasoningDecision>>(IllegalStateException(combinedError))
+            ownDeferred?.complete(errRes)
+            return errRes
+        } finally {
+            if (dedupKey.isNotEmpty() && ownDeferred != null) {
+                inflightRequests.remove(dedupKey, ownDeferred)
             }
         }
-
-        if (allowRuleFallback && ruleFallbackEngine != null) {
-            val resolvedIntent = intent ?: IntentEngine().classify(userMessage)
-            val fallbackOutcome = ruleFallbackEngine.evaluate(
-                userInput = userMessage,
-                intent = resolvedIntent,
-                isCompound = isCompound,
-                priorErrors = failureNotes,
-                languageLabel = languageLabel
-            )
-            healthManager.setActiveEngine(
-                BrainEngineId.RULE_FALLBACK,
-                if (failureNotes.isEmpty()) "Active: Rule-Based Fallback"
-                else "Fallback: Rule-Based (${failureNotes.first()})"
-            )
-            return Result.success(fallbackOutcome)
-        }
-
-        val combinedError = BrainErrorClassifier.redactSensitive(
-            if (failureNotes.isEmpty()) "All enabled AI engines are unavailable or in cooldown."
-            else failureNotes.joinToString("; ")
-        )
-        healthManager.setActiveEngine(null, combinedError)
-        return Result.failure(IllegalStateException(combinedError))
     }
 
     suspend fun planNextInAppStep(
@@ -357,14 +425,14 @@ class UltraBrainRouter(
                 val ex = BrainErrorClassifier.classifyThrowable(engine, ce)
                 if (attempt == 0 && ex.errorType.retrySameEngineOnce && (engine == BrainEngineId.LOCAL_AI || isOnline)) {
                     attempt++
-                    delay(250L)
+                    delay(computeJitteredBackoffMs(attempt))
                     continue
                 }
                 throw ex
             } catch (be: BrainEngineException) {
                 if (attempt == 0 && be.errorType.retrySameEngineOnce && (engine == BrainEngineId.LOCAL_AI || isOnline)) {
                     attempt++
-                    delay(250L)
+                    delay(computeJitteredBackoffMs(attempt))
                     continue
                 }
                 throw be
@@ -372,12 +440,18 @@ class UltraBrainRouter(
                 val ex = BrainErrorClassifier.classifyThrowable(engine, t)
                 if (attempt == 0 && ex.errorType.retrySameEngineOnce && (engine == BrainEngineId.LOCAL_AI || isOnline)) {
                     attempt++
-                    delay(250L)
+                    delay(computeJitteredBackoffMs(attempt))
                     continue
                 }
                 throw ex
             }
         }
+    }
+
+    private fun computeJitteredBackoffMs(attempt: Int): Long {
+        val base = 180L shl attempt.coerceIn(0, 3)
+        val jitter = Random.nextLong(20L, 110L)
+        return (base + jitter).coerceAtMost(1500L)
     }
 
     private suspend fun executeSingleEngine(
@@ -518,10 +592,35 @@ class UltraBrainRouter(
         }
     }
 
-    private fun resolveOrderedEngines(settings: UltraSettings, isOnline: Boolean): List<BrainEngineId> {
+    private fun resolveOrderedEngines(
+        settings: UltraSettings,
+        isOnline: Boolean,
+        taskType: BrainTaskType = BrainTaskType.SIMPLE_CHAT,
+        complexity: PromptComplexity = PromptComplexity.LOW
+    ): List<BrainEngineId> {
         val baseOrder = UltraSettings.normalizePriorityOrder(settings.enginePriorityOrder)
             .mapNotNull { BrainEngineId.fromKey(it) }
             .toMutableList()
+
+        // For high-complexity coding or research tasks in AUTO mode, prefer capable cloud/DeepSeek engines over tiny on-device models when online
+        if (settings.aiProviderMode == AiProviderMode.AUTO &&
+            isOnline &&
+            settings.operatingMode != AiOperatingMode.OFFLINE &&
+            (complexity == PromptComplexity.HIGH || taskType == BrainTaskType.CODING || taskType == BrainTaskType.RESEARCH)
+        ) {
+            val highCapOrder = listOf(
+                BrainEngineId.OLLAMA,
+                BrainEngineId.GEMINI,
+                BrainEngineId.WORKERS_AI,
+                BrainEngineId.OPENAI
+            )
+            for (preferred in highCapOrder.reversed()) {
+                if (preferred in baseOrder && isEngineEnabled(preferred, settings) && !healthManager.isInCooldown(preferred)) {
+                    baseOrder.remove(preferred)
+                    baseOrder.add(0, preferred)
+                }
+            }
+        }
 
         val pinnedEngine = when (settings.aiProviderMode) {
             AiProviderMode.AUTO -> null
@@ -550,7 +649,104 @@ class UltraBrainRouter(
             return if (firstAi != null) listOf(firstAi) else eligible.filter { it == BrainEngineId.RULE_FALLBACK }
         }
 
-        return eligible
+        // Deprioritize engines that crossed configurable soft limit (keep fallback last)
+        val softCap = settings.providerDailySoftCap.coerceAtLeast(10)
+        val nonFallback = eligible.filter { it != BrainEngineId.RULE_FALLBACK }
+        val withinCap = nonFallback.filter { healthManager.getRecord(it).sessionCallCount < softCap }
+        val overCap = nonFallback.filter { healthManager.getRecord(it).sessionCallCount >= softCap }
+        val reordered = withinCap + overCap + eligible.filter { it == BrainEngineId.RULE_FALLBACK }
+        return reordered
+    }
+
+    private fun classifyTask(
+        userMessage: String,
+        isCompound: Boolean,
+        intent: IntentAnalysis?
+    ): Pair<BrainTaskType, PromptComplexity> {
+        val lower = userMessage.lowercase()
+        val words = userMessage.trim().split(Regex("\\s+")).size
+        val taskType = when {
+            lower.contains("evolve") || lower.contains("self analysis") || lower.contains("self-develop") ||
+                lower.contains("pull request") || lower.contains("github") -> BrainTaskType.SELF_EVOLUTION
+            lower.contains("code") || lower.contains("kotlin") || lower.contains("bug") ||
+                lower.contains("refactor") || lower.contains("algorithm") || lower.contains("compile") -> BrainTaskType.CODING
+            lower.contains("research") || lower.contains("compare") || lower.contains("analyze") ||
+                lower.contains("citation") || lower.contains("architecture") -> BrainTaskType.RESEARCH
+            lower.contains("remember") || lower.contains("memory") || lower.contains("forget") -> BrainTaskType.MEMORY
+            isCompound || lower.contains("scroll") || lower.contains("click") || lower.contains("screen") -> BrainTaskType.APP_AUTOMATION
+            intent != null && intent.category != IntentCategory.CONVERSATION -> BrainTaskType.DEVICE_CONTROL
+            words > 24 || lower.contains("explain") || lower.contains("why") || lower.contains("step by step") -> BrainTaskType.COMPLEX_REASONING
+            else -> BrainTaskType.SIMPLE_CHAT
+        }
+        val complexity = when {
+            isCompound || words > 30 || taskType == BrainTaskType.CODING || taskType == BrainTaskType.RESEARCH || taskType == BrainTaskType.SELF_EVOLUTION ->
+                PromptComplexity.HIGH
+            words > 12 || taskType == BrainTaskType.COMPLEX_REASONING || taskType == BrainTaskType.APP_AUTOMATION ->
+                PromptComplexity.MEDIUM
+            else -> PromptComplexity.LOW
+        }
+        return taskType to complexity
+    }
+
+    private fun isCacheEligible(
+        taskType: BrainTaskType,
+        screenContext: String,
+        isCompound: Boolean,
+        history: List<Pair<String, String>>
+    ): Boolean {
+        if (isCompound || screenContext.isNotBlank() || history.size > 4) return false
+        return taskType == BrainTaskType.SIMPLE_CHAT || taskType == BrainTaskType.COMPLEX_REASONING
+    }
+
+    private fun buildCacheKey(
+        message: String,
+        languageLabel: String,
+        providerMode: AiProviderMode,
+        operatingMode: AiOperatingMode
+    ): String = "${providerMode.name}:${operatingMode.name}:${languageLabel.lowercase()}:${message.trim().lowercase().take(320)}"
+
+    private fun putCacheEntry(key: String, outcome: Pair<String, ReasoningDecision>) {
+        if (responseCache.size >= 24) {
+            val now = System.currentTimeMillis()
+            responseCache.entries.removeIf { now >= it.value.expiresAtMs }
+            if (responseCache.size >= 24) {
+                responseCache.keys.firstOrNull()?.let { responseCache.remove(it) }
+            }
+        }
+        responseCache[key] = CachedGatewayResponse(
+            providerLabel = outcome.first,
+            decision = outcome.second,
+            expiresAtMs = System.currentTimeMillis() + 45_000L
+        )
+    }
+
+    private fun compressContext(raw: String, maxChars: Int): String {
+        val trimmed = raw.trim()
+        if (trimmed.length <= maxChars) return trimmed
+        val headChars = (maxChars * 0.7).toInt()
+        val tailChars = (maxChars * 0.25).toInt()
+        return trimmed.take(headChars) + "\n...[compressed]...\n" + trimmed.takeLast(tailChars)
+    }
+
+    private fun trimHistoryToBudget(history: List<Pair<String, String>>, maxTurns: Int): List<Pair<String, String>> {
+        if (history.size <= maxTurns) return history
+        return history.takeLast(maxTurns).map { (role, content) ->
+            role to (if (content.length > 1200) content.take(900) + "..." else content)
+        }
+    }
+
+    private fun verifyDecisionOutput(outcome: Pair<String, ReasoningDecision>): Pair<String, ReasoningDecision> {
+        val (provider, decision) = outcome
+        val cleanReply = decision.directReply
+            .replace(Regex("```(?:json)?\\s*"), "")
+            .replace("```", "")
+            .trim()
+        val safeDecision = if (cleanReply == decision.directReply) {
+            decision
+        } else {
+            decision.copy(directReply = cleanReply.ifBlank { decision.thoughtSummary })
+        }
+        return provider to safeDecision
     }
 
     private fun syncHealthConfig(settings: UltraSettings) {

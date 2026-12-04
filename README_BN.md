@@ -17,20 +17,19 @@ ULTRA AI হলো Kotlin ও Jetpack Compose-ভিত্তিক একটি
   - মিক্সড বাংলা, English ও हिन्दी ভয়েস সাপোর্ট (`LanguageManager`), `VoiceAudioMath.unwrapWavIfPresent` সহ প্রাকৃতিক `gemini-3.8-flash-tts` ও OpenAI অডিও প্লেব্যাক, ফ্লোটিং ডট এবং WorkManager রিমাইন্ডার।
   - `MemoryCrypto` (Android Keystore AES-256-GCM), `PrivacyGuard`, এবং JSON মেমরি এক্সপোর্ট (`exportMemoriesJson`)।
 
-## Cloudflare Workers (`ultra-ai-voice` v3.1.0) ডিপ্লয়মেন্ট ও সেটআপ
+## Cloudflare Workers (`ultra-ai-voice` v3.2.0) ডিপ্লয়মেন্ট ও সেটআপ
 
 1. Cloudflare ড্যাশবোর্ডে Worker-এর GitHub কানেকশন অবশ্যই **`apumsw1/ULTRA-AI`** (`main` ব্রাঞ্চ)-এ সেট করুন (পুরোনো `ULTRA-AI-Assistant` রিপোজিটরি ব্যবহার করবেন না)।
-2. Worker Secrets কনফিগার করুন:
+2. Worker Secrets কনফিগার করুন (`wrangler.toml`-এ বিদ্যমান `ultra-loader-db` এবং `ULTRA_KV` আগে থেকেই কনফিগার করা আছে):
 
 ```bash
 npx wrangler secret put ULTRA_AUTH_TOKEN
 npx wrangler secret put GEMINI_API_KEY
 npx wrangler secret put OPENAI_API_KEY
-
-# ঐচ্ছিক D1 ও KV বাইন্ডিং (আসল ID তৈরি করে wrangler.toml-এ uncomment করুন):
-# npx wrangler d1 create ultra_ai_db
-# npx wrangler d1 migrations apply ultra_ai_db --remote
-# npx wrangler kv namespace create ULTRA_KV
+# ঐচ্ছিক Modal DeepSeek ও GitHub Evolution সিক্রেট:
+# npx wrangler secret put MODAL_KEY
+# npx wrangler secret put MODAL_SECRET
+# npx wrangler secret put GITHUB_TOKEN
 
 npm run check && npm test
 npx wrangler deploy

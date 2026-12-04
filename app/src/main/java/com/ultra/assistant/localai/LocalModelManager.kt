@@ -47,6 +47,31 @@ class LocalModelManager(
 
     fun partialFileFor(spec: LocalModelSpec): File = File(getModelsDirectory(), "${spec.fileName}.part")
 
+    private fun markerFileFor(spec: LocalModelSpec): File = File(getModelsDirectory(), "${spec.fileName}.sha256.verified")
+
+    fun markSha256Verified(spec: LocalModelSpec, file: File, sha256: String) {
+        if (!file.exists() || sha256.isBlank()) return
+        runCatching {
+            markerFileFor(spec).writeText("${sha256.lowercase()}|${file.length()}|${file.lastModified()}")
+        }
+        refreshInstalledModels()
+    }
+
+    private fun hasVerifiedMarker(spec: LocalModelSpec, file: File): Boolean {
+        val marker = markerFileFor(spec)
+        if (!marker.exists() || !marker.isFile) return false
+        return runCatching {
+            val parts = marker.readText().trim().split("|")
+            if (parts.size < 3) return false
+            val recordedSha = parts[0]
+            val recordedLen = parts[1].toLongOrNull() ?: return false
+            val recordedMtime = parts[2].toLongOrNull() ?: return false
+            recordedSha.equals(spec.sha256, ignoreCase = true) &&
+                recordedLen == file.length() &&
+                recordedMtime == file.lastModified()
+        }.getOrDefault(false)
+    }
+
     fun refreshInstalledModels() {
         val current = linkedMapOf<String, InstalledLocalModel>()
         for (spec in LocalModelCatalog.models) {
@@ -56,7 +81,7 @@ class LocalModelManager(
                     spec = spec,
                     file = file,
                     sizeBytes = file.length(),
-                    verifiedSha256 = hasValidGgufMagicHeader(file)
+                    verifiedSha256 = hasValidGgufMagicHeader(file) && hasVerifiedMarker(spec, file)
                 )
             }
         }
@@ -80,16 +105,19 @@ class LocalModelManager(
             ?: return@withContext ModelIntegrityResult(modelId, false, reason = "Unknown model ID: $modelId")
         val file = modelFileFor(spec)
         if (!file.exists() || !file.isFile || file.length() == 0L) {
+            markerFileFor(spec).delete()
             refreshInstalledModels()
             return@withContext ModelIntegrityResult(modelId, false, reason = "Model file missing or empty")
         }
         if (requireGgufHeader && !hasValidGgufMagicHeader(file)) {
+            markerFileFor(spec).delete()
             if (deleteIfCorrupted) file.delete()
             refreshInstalledModels()
             return@withContext ModelIntegrityResult(modelId, false, reason = "Invalid GGUF header signature")
         }
         val sha = computeSha256(file)
         if (!sha.equals(spec.sha256, ignoreCase = true)) {
+            markerFileFor(spec).delete()
             if (deleteIfCorrupted) file.delete()
             refreshInstalledModels()
             return@withContext ModelIntegrityResult(
@@ -99,7 +127,7 @@ class LocalModelManager(
                 reason = "SHA-256 mismatch (expected ${spec.sha256.take(12)}, got ${sha.take(12)})"
             )
         }
-        refreshInstalledModels()
+        markSha256Verified(spec, file, sha)
         ModelIntegrityResult(modelId, true, computedSha256 = sha, reason = "Verified")
     }
 
@@ -107,6 +135,7 @@ class LocalModelManager(
         val spec = LocalModelCatalog.findById(modelId) ?: return false
         val mainDeleted = modelFileFor(spec).let { !it.exists() || it.delete() }
         partialFileFor(spec).delete()
+        markerFileFor(spec).delete()
         refreshInstalledModels()
         return mainDeleted
     }

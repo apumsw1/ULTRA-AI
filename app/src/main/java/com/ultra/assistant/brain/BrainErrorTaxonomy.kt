@@ -46,9 +46,33 @@ enum class ProviderHealthStatus(val label: String) {
     DISABLED("Disabled")
 }
 
+enum class BrainCircuitState(val label: String) {
+    CLOSED("Closed"),
+    OPEN("Open"),
+    HALF_OPEN("Half-Open")
+}
+
+enum class BrainTaskType(val label: String) {
+    SIMPLE_CHAT("Simple Chat"),
+    COMPLEX_REASONING("Complex Reasoning"),
+    CODING("Coding & Engineering"),
+    RESEARCH("Research"),
+    DEVICE_CONTROL("Device Control"),
+    APP_AUTOMATION("App Automation"),
+    MEMORY("Memory"),
+    SELF_EVOLUTION("Self-Evolution")
+}
+
+enum class PromptComplexity(val label: String) {
+    LOW("Low"),
+    MEDIUM("Medium"),
+    HIGH("High")
+}
+
 data class ProviderHealthRecord(
     val engineId: BrainEngineId,
     val status: ProviderHealthStatus = ProviderHealthStatus.CONFIGURED,
+    val circuitState: BrainCircuitState = BrainCircuitState.CLOSED,
     val configured: Boolean = true,
     val activeModel: String = "",
     val lastSuccessMs: Long = 0L,
@@ -57,7 +81,8 @@ data class ProviderHealthRecord(
     val lastErrorMessage: String = "",
     val cooldownUntilMs: Long = 0L,
     val consecutiveFailures: Int = 0,
-    val latencyMs: Long = 0L
+    val latencyMs: Long = 0L,
+    val sessionCallCount: Int = 0
 ) {
     fun cooldownRemainingSec(nowMs: Long = System.currentTimeMillis()): Long =
         if (cooldownUntilMs > nowMs) ((cooldownUntilMs - nowMs + 999L) / 1000L) else 0L

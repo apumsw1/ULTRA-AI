@@ -1,6 +1,7 @@
 package com.ultra.assistant.ui.intelligence
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Bookmark
@@ -51,7 +53,12 @@ import com.ultra.assistant.brain.AgentHealthStats
 import com.ultra.assistant.brain.AgentRole
 import com.ultra.assistant.brain.BrainTelemetryState
 import com.ultra.assistant.data.UltraSettings
+import com.ultra.assistant.evolution.DiscoveryInsight
+import com.ultra.assistant.evolution.EvolutionCycleState
+import com.ultra.assistant.evolution.GitHubRepoStatus
 import com.ultra.assistant.memory.CloudMemorySyncStatus
+import com.ultra.assistant.memory.DevelopmentMemoryEntity
+import com.ultra.assistant.memory.EvolutionHistoryEntity
 import com.ultra.assistant.memory.MemoryRecordEntity
 import com.ultra.assistant.research.ResearchMode
 import com.ultra.assistant.research.ResearchReport
@@ -91,7 +98,20 @@ fun IntelligenceScreen(
     onExportMemories: () -> Unit = {},
     onClearAllMemories: () -> Unit,
     onRunRetentionPurge: () -> Unit,
-    onOpenFreeBrainSettings: () -> Unit = {}
+    onOpenFreeBrainSettings: () -> Unit = {},
+    evolutionCycleState: EvolutionCycleState = EvolutionCycleState(),
+    gitHubRepoStatus: GitHubRepoStatus = GitHubRepoStatus(),
+    developmentMemories: List<DevelopmentMemoryEntity> = emptyList(),
+    evolutionHistory: List<EvolutionHistoryEntity> = emptyList(),
+    onRunEvolutionCycle: (Boolean) -> Unit = {},
+    onPauseEvolutionCycle: () -> Unit = {},
+    onResumeEvolutionCycle: () -> Unit = {},
+    onCancelEvolutionCycle: () -> Unit = {},
+    onRefreshGitHubStatus: () -> Unit = {},
+    onProposeDraftPr: (DiscoveryInsight) -> Unit = {},
+    onSaveGitHubToken: (String) -> Unit = {},
+    onClearGitHubToken: () -> Unit = {},
+    onUpdateEvolutionConfig: (Boolean, Boolean, Int) -> Unit = { _, _, _ -> }
 ) {
     var selectedSubTab by rememberSaveable { mutableIntStateOf(0) }
 
@@ -103,15 +123,17 @@ fun IntelligenceScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             listOf(
                 copy.brainTabAgents,
                 copy.brainTabResearch,
                 copy.brainTabMemory,
-                copy.brainTabAwareness
+                copy.brainTabAwareness,
+                copy.brainTabEvolution
             ).forEachIndexed { idx, label ->
                 FilterChip(
                     selected = selectedSubTab == idx,
@@ -150,6 +172,23 @@ fun IntelligenceScreen(
                 securityAudit = securityAudit,
                 cloudMemoryStatus = cloudMemoryStatus,
                 onRunRetentionPurge = onRunRetentionPurge
+            )
+            4 -> EvolutionTab(
+                settings = settings,
+                cycleState = evolutionCycleState,
+                repoStatus = gitHubRepoStatus,
+                developmentMemories = developmentMemories,
+                evolutionHistory = evolutionHistory,
+                onRunCycle = onRunEvolutionCycle,
+                onPauseCycle = onPauseEvolutionCycle,
+                onResumeCycle = onResumeEvolutionCycle,
+                onCancelCycle = onCancelEvolutionCycle,
+                onRefreshGitHubStatus = onRefreshGitHubStatus,
+                onProposeDraftPr = onProposeDraftPr,
+                onSaveGitHubToken = onSaveGitHubToken,
+                onClearGitHubToken = onClearGitHubToken,
+                onUpdateEvolutionConfig = onUpdateEvolutionConfig,
+                onOpenUrl = onOpenUrl
             )
         }
     }

@@ -97,7 +97,7 @@ data class UltraSettings(
     val encryptLongTermMemory: Boolean = true,
     val autoResearchCitations: Boolean = true,
     val cloudSyncEnabled: Boolean = false,
-    val encryptCloudMemory: Boolean = false,
+    val encryptCloudMemory: Boolean = true,
     val memoryTtlDays: Int = 30,
     val allowNotificationContext: Boolean = false,
     val requireSmsConfirmation: Boolean = true,
@@ -117,7 +117,12 @@ data class UltraSettings(
     val ollamaEndpoint: String = DEFAULT_OLLAMA_ENDPOINT,
     val ollamaModel: String = "llama3.2:3b",
     val ollamaAuthToken: String = "",
-    val workersAiModel: String = DEFAULT_WORKERS_AI_MODEL
+    val workersAiModel: String = DEFAULT_WORKERS_AI_MODEL,
+    val voiceGreetingEnabled: Boolean = true,
+    val evolutionEnabled: Boolean = true,
+    val evolutionWifiOnly: Boolean = true,
+    val evolutionMinBatteryPct: Int = 25,
+    val providerDailySoftCap: Int = 120
 ) {
     companion object {
         const val DEFAULT_WORKER_ENDPOINT = "https://ultra-ai-voice.ultraloader.workers.dev/"
@@ -324,7 +329,7 @@ class LocalSettingsRepository(context: Context) {
 
     fun cloudSyncEnabled(): Boolean = prefs.getBoolean("cloud_sync_enabled", false)
 
-    fun encryptCloudMemory(): Boolean = prefs.getBoolean("encrypt_cloud_memory", false)
+    fun encryptCloudMemory(): Boolean = prefs.getBoolean("encrypt_cloud_memory", true)
 
     fun memoryTtlDays(): Int = prefs.getInt("memory_ttl_days", 30).coerceIn(1, 365)
 
@@ -371,6 +376,16 @@ class LocalSettingsRepository(context: Context) {
     fun workersAiModel(): String =
         prefs.getString("workers_ai_model", UltraSettings.DEFAULT_WORKERS_AI_MODEL)?.trim().orEmpty()
             .ifBlank { UltraSettings.DEFAULT_WORKERS_AI_MODEL }
+
+    fun voiceGreetingEnabled(): Boolean = prefs.getBoolean("voice_greeting_enabled", true)
+
+    fun evolutionEnabled(): Boolean = prefs.getBoolean("evolution_enabled", true)
+
+    fun evolutionWifiOnly(): Boolean = prefs.getBoolean("evolution_wifi_only", true)
+
+    fun evolutionMinBatteryPct(): Int = prefs.getInt("evolution_min_battery_pct", 25).coerceIn(10, 80)
+
+    fun providerDailySoftCap(): Int = prefs.getInt("provider_daily_soft_cap", 120).coerceIn(10, 5000)
 
     fun voiceName(): String? = prefs.getString("voice_name", null)
 
@@ -464,6 +479,11 @@ class LocalSettingsRepository(context: Context) {
             data[KEY_OLLAMA_MODEL] = cleanOllamaModel
             data[KEY_OLLAMA_AUTH_TOKEN] = cleanOllamaToken
             data[KEY_WORKERS_AI_MODEL] = cleanWorkersModel
+            data[KEY_VOICE_GREETING_ENABLED] = next.voiceGreetingEnabled
+            data[KEY_EVOLUTION_ENABLED] = next.evolutionEnabled
+            data[KEY_EVOLUTION_WIFI_ONLY] = next.evolutionWifiOnly
+            data[KEY_EVOLUTION_MIN_BATTERY_PCT] = next.evolutionMinBatteryPct.coerceIn(10, 80)
+            data[KEY_PROVIDER_DAILY_SOFT_CAP] = next.providerDailySoftCap.coerceIn(10, 5000)
 
             prefs.edit()
                 .putString("user_display_name", cleanName)
@@ -503,6 +523,11 @@ class LocalSettingsRepository(context: Context) {
                 .putString("ollama_model", cleanOllamaModel)
                 .putString("ollama_auth_token", cleanOllamaToken)
                 .putString("workers_ai_model", cleanWorkersModel)
+                .putBoolean("voice_greeting_enabled", next.voiceGreetingEnabled)
+                .putBoolean("evolution_enabled", next.evolutionEnabled)
+                .putBoolean("evolution_wifi_only", next.evolutionWifiOnly)
+                .putInt("evolution_min_battery_pct", next.evolutionMinBatteryPct.coerceIn(10, 80))
+                .putInt("provider_daily_soft_cap", next.providerDailySoftCap.coerceIn(10, 5000))
                 .apply()
         }
     }
@@ -570,7 +595,12 @@ class LocalSettingsRepository(context: Context) {
             ollamaEndpoint = UltraSettings.normalizeOpenAiCompatibleEndpoint(data[KEY_OLLAMA_ENDPOINT] ?: ollamaEndpoint()),
             ollamaModel = (data[KEY_OLLAMA_MODEL] ?: ollamaModel()).ifBlank { "llama3.2:3b" },
             ollamaAuthToken = UltraSettings.sanitizeOptionalApiToken(data[KEY_OLLAMA_AUTH_TOKEN] ?: ollamaAuthToken()),
-            workersAiModel = (data[KEY_WORKERS_AI_MODEL] ?: workersAiModel()).ifBlank { UltraSettings.DEFAULT_WORKERS_AI_MODEL }
+            workersAiModel = (data[KEY_WORKERS_AI_MODEL] ?: workersAiModel()).ifBlank { UltraSettings.DEFAULT_WORKERS_AI_MODEL },
+            voiceGreetingEnabled = data[KEY_VOICE_GREETING_ENABLED] ?: voiceGreetingEnabled(),
+            evolutionEnabled = data[KEY_EVOLUTION_ENABLED] ?: evolutionEnabled(),
+            evolutionWifiOnly = data[KEY_EVOLUTION_WIFI_ONLY] ?: evolutionWifiOnly(),
+            evolutionMinBatteryPct = (data[KEY_EVOLUTION_MIN_BATTERY_PCT] ?: evolutionMinBatteryPct()).coerceIn(10, 80),
+            providerDailySoftCap = (data[KEY_PROVIDER_DAILY_SOFT_CAP] ?: providerDailySoftCap()).coerceIn(10, 5000)
         )
     }
 
@@ -623,5 +653,10 @@ class LocalSettingsRepository(context: Context) {
         val KEY_OLLAMA_MODEL = stringPreferencesKey("ollama_model")
         val KEY_OLLAMA_AUTH_TOKEN = stringPreferencesKey("ollama_auth_token")
         val KEY_WORKERS_AI_MODEL = stringPreferencesKey("workers_ai_model")
+        val KEY_VOICE_GREETING_ENABLED = booleanPreferencesKey("voice_greeting_enabled")
+        val KEY_EVOLUTION_ENABLED = booleanPreferencesKey("evolution_enabled")
+        val KEY_EVOLUTION_WIFI_ONLY = booleanPreferencesKey("evolution_wifi_only")
+        val KEY_EVOLUTION_MIN_BATTERY_PCT = intPreferencesKey("evolution_min_battery_pct")
+        val KEY_PROVIDER_DAILY_SOFT_CAP = intPreferencesKey("provider_daily_soft_cap")
     }
 }

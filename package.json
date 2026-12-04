@@ -1,6 +1,6 @@
 {
   "name": "ultra-ai-voice-worker",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "private": true,
   "description": "ULTRA AI Voice & JARVIS Agent Cloudflare Worker Gateway",
   "type": "module",

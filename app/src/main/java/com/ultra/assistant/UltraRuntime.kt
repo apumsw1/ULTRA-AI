@@ -16,6 +16,10 @@ import com.ultra.assistant.control.NotificationRepository
 import com.ultra.assistant.control.ScreenController
 import com.ultra.assistant.data.LocalSettingsRepository
 import com.ultra.assistant.data.NetworkMonitor
+import com.ultra.assistant.evolution.AutonomousDevelopmentManager
+import com.ultra.assistant.evolution.DevelopmentMemoryStore
+import com.ultra.assistant.evolution.GitHubDeveloperClient
+import com.ultra.assistant.evolution.SelfAnalysisEngine
 import com.ultra.assistant.firebase.CloudSyncRepository
 import com.ultra.assistant.localai.DeviceCapabilityDetector
 import com.ultra.assistant.localai.LocalInferenceEngine
@@ -89,6 +93,18 @@ object UltraRuntime {
 
     @Volatile
     private var agentMgr: AgentManager? = null
+
+    @Volatile
+    private var devMemoryStoreInst: DevelopmentMemoryStore? = null
+
+    @Volatile
+    private var githubClientInst: GitHubDeveloperClient? = null
+
+    @Volatile
+    private var selfAnalysisInst: SelfAnalysisEngine? = null
+
+    @Volatile
+    private var autoDevMgrInst: AutonomousDevelopmentManager? = null
 
     fun settingsRepository(context: Context): LocalSettingsRepository =
         settingsRepo ?: synchronized(this) {
@@ -251,6 +267,46 @@ object UltraRuntime {
             ).also { agentMgr = it }
         }
 
+    fun developmentMemoryStore(context: Context): DevelopmentMemoryStore =
+        devMemoryStoreInst ?: synchronized(this) {
+            devMemoryStoreInst ?: DevelopmentMemoryStore(context.applicationContext).also {
+                devMemoryStoreInst = it
+            }
+        }
+
+    fun gitHubDeveloperClient(context: Context): GitHubDeveloperClient =
+        githubClientInst ?: synchronized(this) {
+            githubClientInst ?: GitHubDeveloperClient(
+                context = context.applicationContext,
+                settingsRepository = settingsRepository(context)
+            ).also { githubClientInst = it }
+        }
+
+    fun selfAnalysisEngine(context: Context): SelfAnalysisEngine =
+        selfAnalysisInst ?: synchronized(this) {
+            val appCtx = context.applicationContext
+            selfAnalysisInst ?: SelfAnalysisEngine(
+                settingsRepository = settingsRepository(appCtx),
+                healthManager = providerHealthManager(),
+                feedbackLearningManager = feedbackLearningManager(appCtx),
+                awarenessEngine = awarenessEngine(appCtx),
+                brainRouter = ultraBrainRouter(appCtx)
+            ).also { selfAnalysisInst = it }
+        }
+
+    fun autonomousDevelopmentManager(context: Context): AutonomousDevelopmentManager =
+        autoDevMgrInst ?: synchronized(this) {
+            val appCtx = context.applicationContext
+            autoDevMgrInst ?: AutonomousDevelopmentManager(
+                context = appCtx,
+                settingsRepository = settingsRepository(appCtx),
+                memoryStore = developmentMemoryStore(appCtx),
+                selfAnalysisEngine = selfAnalysisEngine(appCtx),
+                gitHubClient = gitHubDeveloperClient(appCtx),
+                awarenessEngine = awarenessEngine(appCtx)
+            ).also { autoDevMgrInst = it }
+        }
+
     /**
      * Clears temporary conversation turns, session notes, follow-up slots, and captured notifications
      * when the app closes, while preserving opted-in encrypted Long-Term Memories.
@@ -284,6 +340,10 @@ object UltraRuntime {
             healthManagerInst = null
             brainRouterInst = null
             agentMgr = null
+            devMemoryStoreInst = null
+            githubClientInst = null
+            selfAnalysisInst = null
+            autoDevMgrInst = null
         }
     }
 }

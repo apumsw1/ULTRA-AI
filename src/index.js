@@ -126,9 +126,25 @@ function resetProviderHealth(env, targetProvider = null) {
 
 function resolveModalConfig(env) {
   const rawUrl = typeof env?.MODAL_API_URL === "string" ? env.MODAL_API_URL.trim() : "";
-  const modalKey = typeof env?.MODAL_API_KEY === "string" ? env.MODAL_API_KEY.trim() : "";
+  const modalApiKey = typeof env?.MODAL_API_KEY === "string" ? env.MODAL_API_KEY.trim() : "";
+  const explicitModalKey = typeof env?.MODAL_KEY === "string" ? env.MODAL_KEY.trim() : "";
+  const explicitModalSecret = typeof env?.MODAL_SECRET === "string" ? env.MODAL_SECRET.trim() : "";
   const deepseekKey = typeof env?.DEEPSEEK_API_KEY === "string" ? env.DEEPSEEK_API_KEY.trim() : "";
   const explicitModel = typeof env?.MODAL_MODEL === "string" ? env.MODAL_MODEL.trim() : "";
+
+  let modalKey = explicitModalKey;
+  let modalSecret = explicitModalSecret;
+  let bearerKey = "";
+  if (modalApiKey) {
+    const colonIdx = modalApiKey.indexOf(":");
+    if (!modalKey && !modalSecret && colonIdx > 0 && colonIdx < modalApiKey.length - 1) {
+      modalKey = modalApiKey.slice(0, colonIdx).trim();
+      modalSecret = modalApiKey.slice(colonIdx + 1).trim();
+    } else {
+      bearerKey = modalApiKey;
+    }
+  }
+
   if (rawUrl) {
     const cleanBase = rawUrl.replace(/\/+$/, "");
     let chatUrl;
@@ -149,7 +165,9 @@ function resolveModalConfig(env) {
       baseUrl: cleanBase,
       chatUrl,
       modelsUrl,
-      apiKey: modalKey,
+      apiKey: bearerKey,
+      modalKey,
+      modalSecret,
       model: explicitModel || DEFAULT_MODAL_MODEL
     };
   }
@@ -161,6 +179,8 @@ function resolveModalConfig(env) {
       chatUrl: DEFAULT_DEEPSEEK_CHAT_URL,
       modelsUrl: "https://api.deepseek.com/v1/models",
       apiKey: deepseekKey,
+      modalKey: "",
+      modalSecret: "",
       model: explicitModel || (typeof env?.DEEPSEEK_MODEL === "string" && env.DEEPSEEK_MODEL.trim()) || DEFAULT_DEEPSEEK_MODEL
     };
   }
@@ -171,8 +191,24 @@ function resolveModalConfig(env) {
     chatUrl: "",
     modelsUrl: "",
     apiKey: "",
+    modalKey: "",
+    modalSecret: "",
     model: explicitModel || DEFAULT_MODAL_MODEL
   };
+}
+
+function buildModalAuthHeaders(cfg, extra = {}) {
+  const headers = { ...extra };
+  if (cfg?.modalKey && cfg?.modalSecret) {
+    headers["Modal-Key"] = cfg.modalKey;
+    headers["Modal-Secret"] = cfg.modalSecret;
+  } else if (cfg?.modalKey && !cfg?.apiKey) {
+    headers["Modal-Key"] = cfg.modalKey;
+  }
+  if (cfg?.apiKey) {
+    headers.Authorization = `Bearer ${cfg.apiKey}`;
+  }
+  return headers;
 }
 
 function buildProviderHealthSnapshot(env) {
@@ -237,7 +273,7 @@ function resolveCorsHeaders(request, env) {
   return {
     "Access-Control-Allow-Origin": allowOrigin,
     "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Ultra-Client, X-Firebase-AppCheck, X-Firebase-Auth",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Ultra-Client, X-Firebase-AppCheck, X-Firebase-Auth, X-GitHub-Token",
     "Cache-Control": "no-store",
     "Vary": "Origin",
     "Content-Type": "application/json; charset=utf-8"
@@ -991,7 +1027,7 @@ async function resolveModalServedModel(env, cfg) {
     return env.MODAL_MODEL.trim();
   }
   try {
-    const headers = cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {};
+    const headers = buildModalAuthHeaders(cfg);
     const res = await fetch(cfg.modelsUrl, {
       method: "GET",
       signal: AbortSignal.timeout(4000),
@@ -1032,10 +1068,7 @@ async function callModalOpenAICompatible(env, message, history, language, toolsJ
     })),
     { role: "user", content: message }
   ];
-  const headers = { "Content-Type": "application/json" };
-  if (cfg.apiKey) {
-    headers.Authorization = `Bearer ${cfg.apiKey}`;
-  }
+  const headers = buildModalAuthHeaders(cfg, { "Content-Type": "application/json" });
   let response;
   try {
     response = await fetch(cfg.chatUrl, {
@@ -1369,7 +1402,42 @@ async function gatherVerifiedResearchSources(query, mode) {
     }
   }
 
-  return citations;
+  // Deduplicate normalized URLs cleanly across sources while preserving source order
+  const seenUrls = new Set();
+  const deduped = [];
+  for (const item of citations) {
+    const normUrl = String(item.url || "").trim().replace(/\/+$/, "").toLowerCase();
+    if (!normUrl || seenUrls.has(normUrl)) continue;
+    seenUrls.add(normUrl);
+    deduped.push(item);
+  }
+  return deduped;
+}
+
+function computeResearchVerification(citations) {
+  const safeCitations = Array.isArray(citations) ? citations : [];
+  const sourceTypes = Array.from(new Set(safeCitations.map((c) => String(c.sourceType || "web").toLowerCase())));
+  const domains = Array.from(new Set(safeCitations.map((c) => {
+    try {
+      return new URL(c.url).hostname.toLowerCase();
+    } catch {
+      return "";
+    }
+  }).filter(Boolean)));
+  const count = safeCitations.length;
+  const multiSourceCorroborated = sourceTypes.length >= 2 && count >= 2;
+  const confidenceScore = count === 0
+    ? 15
+    : Math.min(95, 35 + Math.min(4, count) * 10 + (sourceTypes.length - 1) * 15);
+  const confidenceLevel = confidenceScore >= 75 ? "high" : (confidenceScore >= 50 ? "medium" : "low");
+  return {
+    citationCount: count,
+    distinctDomains: domains.length,
+    sourceTypes,
+    multiSourceCorroborated,
+    confidenceScore,
+    confidenceLevel
+  };
 }
 
 async function synthesizeResearchReport(env, query, mode, language, citations) {
@@ -1776,8 +1844,7 @@ async function runLiveConnectivityProbe(env) {
       return { configured: false, ok: false, verified: false, model: cfg.model, latencyMs: 0, errorType: "configuration", normalizedError: "PROVIDER_DISABLED", error: "MODAL_API_URL is not configured" };
     }
     try {
-      const headers = { "Content-Type": "application/json" };
-      if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+      const headers = buildModalAuthHeaders(cfg, { "Content-Type": "application/json" });
       const model = await resolveModalServedModel(env, cfg);
       const res = await fetch(cfg.chatUrl, {
         method: "POST",
@@ -2014,7 +2081,10 @@ export default {
           "/api/tools",
           "/api/tools/validate",
           "/api/tasks",
-          "/api/audit"
+          "/api/audit",
+          "/api/github/status",
+          "/api/github/read",
+          "/api/github/propose-pr"
         ]
       });
     }
@@ -3138,6 +3208,7 @@ export default {
       const language = String(body.language || "Auto").slice(0, 40);
 
       const citations = await gatherVerifiedResearchSources(query, mode);
+      const verification = computeResearchVerification(citations);
       const synthesis = await synthesizeResearchReport(env, query, mode, language, citations);
       let researchLogSaved = false;
 
@@ -3173,10 +3244,285 @@ export default {
         contradictions: String(synthesis.contradictions || "").trim(),
         limitations: String(synthesis.limitations || "").trim(),
         recommendations: String(synthesis.recommendations || "").trim(),
+        verification,
         citations
       }, 200, rateHeaders);
+    }
+
+    // ============================================================
+    // AUTONOMOUS EVOLUTION GITHUB PROXY (/api/github/*)
+    // All GitHub tokens stay on Worker Secrets (`GITHUB_TOKEN`) or caller runtime header (`X-GitHub-Token`).
+    // Never modifies or auto-merges into `main`; proposes isolated `ultra-evo/*` PRs only.
+    // ============================================================
+    if (pathname.startsWith("/api/github/")) {
+      const ghAccess = resolveGitHubRepoAccess(request, env, url);
+      if (!ghAccess.allowed) {
+        return respond({ ok: false, errorType: "validation", error: ghAccess.error }, 403);
+      }
+      const { owner, repo, token } = ghAccess;
+
+      if (pathname === "/api/github/status" && request.method === "GET") {
+        const ghHeaders = buildGitHubHeaders(token);
+        try {
+          const [repoRes, branchRes, runsRes] = await Promise.all([
+            fetch(`https://api.github.com/repos/${owner}/${repo}`, { headers: ghHeaders, signal: AbortSignal.timeout(9000) }),
+            fetch(`https://api.github.com/repos/${owner}/${repo}/commits/main`, { headers: ghHeaders, signal: AbortSignal.timeout(9000) }),
+            fetch(`https://api.github.com/repos/${owner}/${repo}/actions/runs?per_page=5`, { headers: ghHeaders, signal: AbortSignal.timeout(9000) })
+          ]);
+          const repoJson = repoRes.ok ? await repoRes.json().catch(() => ({})) : {};
+          const commitJson = branchRes.ok ? await branchRes.json().catch(() => ({})) : {};
+          const runsJson = runsRes.ok ? await runsRes.json().catch(() => ({})) : {};
+          const recentRuns = Array.isArray(runsJson?.workflow_runs)
+            ? runsJson.workflow_runs.slice(0, 5).map((r) => ({
+                id: r.id,
+                name: r.name,
+                status: r.status,
+                conclusion: r.conclusion,
+                branch: r.head_branch,
+                createdAt: r.created_at
+              }))
+            : [];
+          return respond({
+            ok: repoRes.ok,
+            repository: `${owner}/${repo}`,
+            defaultBranch: repoJson?.default_branch || "main",
+            writeConfigured: Boolean(token),
+            latestCommitSha: commitJson?.sha ? String(commitJson.sha).slice(0, 12) : "",
+            latestCommitMessage: commitJson?.commit?.message ? String(commitJson.commit.message).slice(0, 160) : "",
+            recentWorkflowRuns: recentRuns,
+            httpStatus: repoRes.status
+          }, repoRes.ok ? 200 : repoRes.status);
+        } catch (err) {
+          return respond({
+            ok: false,
+            repository: `${owner}/${repo}`,
+            writeConfigured: Boolean(token),
+            error: String(err?.message || "GitHub status check failed").slice(0, 220)
+          }, 502);
+        }
+      }
+
+      if (pathname === "/api/github/read" && request.method === "POST") {
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return respond({ ok: false, error: "Invalid JSON body" }, 400);
+        }
+        const rawPath = String(body.path || "").trim().replace(/^\/+/, "");
+        const ref = String(body.ref || "main").trim().slice(0, 80);
+        if (!isSafeRepoPath(rawPath, true)) {
+          return respond({ ok: false, errorType: "validation", error: "Unsafe or restricted repository path." }, 422);
+        }
+        const targetUrl = rawPath
+          ? `https://api.github.com/repos/${owner}/${repo}/contents/${rawPath.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(ref)}`
+          : `https://api.github.com/repos/${owner}/${repo}/contents?ref=${encodeURIComponent(ref)}`;
+        try {
+          const res = await fetch(targetUrl, { headers: buildGitHubHeaders(token), signal: AbortSignal.timeout(9000) });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            return respond({ ok: false, error: data?.message || `GitHub HTTP ${res.status}` }, res.status);
+          }
+          if (Array.isArray(data)) {
+            return respond({
+              ok: true,
+              type: "dir",
+              path: rawPath,
+              entries: data.slice(0, 100).map((e) => ({ name: e.name, path: e.path, type: e.type, size: e.size || 0 }))
+            });
+          }
+          const decoded = data?.encoding === "base64" && data?.content
+            ? atob(String(data.content).replace(/\s+/g, "")).slice(0, 64000)
+            : "";
+          return respond({
+            ok: true,
+            type: "file",
+            path: data?.path || rawPath,
+            sha: data?.sha || "",
+            size: data?.size || 0,
+            content: decoded
+          });
+        } catch (err) {
+          return respond({ ok: false, error: String(err?.message || "GitHub read failed").slice(0, 220) }, 502);
+        }
+      }
+
+      if (pathname === "/api/github/propose-pr" && request.method === "POST") {
+        if (!token) {
+          return respond({
+            ok: false,
+            errorType: "configuration",
+            error: "GITHUB_TOKEN secret is not configured on Worker (and no X-GitHub-Token provided). Autonomous PR creation requires a repository token."
+          }, 503);
+        }
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return respond({ ok: false, error: "Invalid JSON body" }, 400);
+        }
+        const title = String(body.title || "").trim().slice(0, 140);
+        const description = String(body.description || "").trim().slice(0, 3000);
+        const branchSlug = String(body.branchSlug || "evolution")
+          .toLowerCase()
+          .replace(/[^a-z0-9-_]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 40) || "evolution";
+        const branchName = `ultra-evo/${branchSlug}-${Date.now().toString(36)}`;
+        const changes = Array.isArray(body.changes) ? body.changes.slice(0, 10) : [];
+        if (!title || changes.length === 0) {
+          return respond({ ok: false, error: "PR title and at least one validated file change are required." }, 400);
+        }
+        for (const ch of changes) {
+          const p = String(ch?.path || "").trim().replace(/^\/+/, "");
+          if (!isSafeRepoPath(p, false) || typeof ch?.content !== "string") {
+            return respond({ ok: false, errorType: "validation", error: `Invalid or protected change path '${p}'.` }, 422);
+          }
+        }
+
+        const ghHeaders = buildGitHubHeaders(token, { "Content-Type": "application/json" });
+        try {
+          const mainRefRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/git/ref/heads/main`, {
+            headers: ghHeaders,
+            signal: AbortSignal.timeout(9000)
+          });
+          if (!mainRefRes.ok) {
+            return respond({ ok: false, error: `Failed to resolve main ref (HTTP ${mainRefRes.status})` }, mainRefRes.status);
+          }
+          const mainRefJson = await mainRefRes.json();
+          const baseSha = mainRefJson?.object?.sha;
+          if (!baseSha) {
+            return respond({ ok: false, error: "Unable to read main branch HEAD SHA." }, 502);
+          }
+
+          const createRefRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/git/refs`, {
+            method: "POST",
+            headers: ghHeaders,
+            signal: AbortSignal.timeout(9000),
+            body: JSON.stringify({ ref: `refs/heads/${branchName}`, sha: baseSha })
+          });
+          if (!createRefRes.ok) {
+            const errJson = await createRefRes.json().catch(() => ({}));
+            return respond({ ok: false, error: errJson?.message || `Failed to create branch ${branchName}` }, createRefRes.status);
+          }
+
+          for (const ch of changes) {
+            const p = String(ch.path).trim().replace(/^\/+/, "");
+            const existingRes = await fetch(
+              `https://api.github.com/repos/${owner}/${repo}/contents/${p.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(branchName)}`,
+              { headers: ghHeaders, signal: AbortSignal.timeout(9000) }
+            );
+            const existingJson = existingRes.ok ? await existingRes.json().catch(() => ({})) : {};
+            const putPayload = {
+              message: String(ch.message || `chore(ultra-evo): ${title}`).slice(0, 140),
+              content: utf8ToBase64(ch.content),
+              branch: branchName,
+              ...(existingJson?.sha ? { sha: existingJson.sha } : {})
+            };
+            const putRes = await fetch(
+              `https://api.github.com/repos/${owner}/${repo}/contents/${p.split("/").map(encodeURIComponent).join("/")}`,
+              {
+                method: "PUT",
+                headers: ghHeaders,
+                signal: AbortSignal.timeout(12000),
+                body: JSON.stringify(putPayload)
+              }
+            );
+            if (!putRes.ok) {
+              const errPut = await putRes.json().catch(() => ({}));
+              return respond({ ok: false, error: errPut?.message || `Failed to commit '${p}' on branch ${branchName}` }, putRes.status);
+            }
+          }
+
+          const prRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/pulls`, {
+            method: "POST",
+            headers: ghHeaders,
+            signal: AbortSignal.timeout(12000),
+            body: JSON.stringify({
+              title: `[ULTRA Evolution] ${title}`,
+              head: branchName,
+              base: "main",
+              draft: true,
+              body: `${description || "Autonomous improvement proposal generated by ULTRA Evolution Brain."}\n\n---\n*Safety Policy: Opened as Draft PR against \`main\`. Never auto-merged without CI verification and human approval.*`
+            })
+          });
+          const prJson = await prRes.json().catch(() => ({}));
+          if (!prRes.ok) {
+            return respond({ ok: false, branch: branchName, error: prJson?.message || `Failed to open PR (HTTP ${prRes.status})` }, prRes.status);
+          }
+
+          return respond({
+            ok: true,
+            repository: `${owner}/${repo}`,
+            branch: branchName,
+            prNumber: prJson.number,
+            prUrl: prJson.html_url,
+            draft: Boolean(prJson.draft),
+            autoMerged: false
+          }, 201);
+        } catch (err) {
+          return respond({ ok: false, error: String(err?.message || "GitHub PR proposal failed").slice(0, 220) }, 502);
+        }
+      }
+
+      return respond({ ok: false, error: "Unsupported /api/github route" }, 404);
     }
 
     return respond({ ok: false, error: "Not found" }, 404);
   }
 };
+
+function resolveGitHubRepoAccess(request, env, url) {
+  const allowedList = String(env?.GITHUB_ALLOWED_REPOS || "apumsw1/ULTRA-AI")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const requestedRepo = String(url.searchParams.get("repo") || allowedList[0] || "apumsw1/ULTRA-AI").trim();
+  if (!allowedList.includes(requestedRepo) || !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(requestedRepo)) {
+    return { allowed: false, error: `Repository '${requestedRepo}' is not in GITHUB_ALLOWED_REPOS allowlist.` };
+  }
+  const [owner, repo] = requestedRepo.split("/");
+  const headerToken = String(request.headers.get("X-GitHub-Token") || "").trim();
+  const envToken = typeof env?.GITHUB_TOKEN === "string" ? env.GITHUB_TOKEN.trim() : "";
+  return { allowed: true, owner, repo, token: headerToken || envToken };
+}
+
+function buildGitHubHeaders(token, extra = {}) {
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "ULTRA-AI-Evolution-Agent/3.2",
+    "X-GitHub-Api-Version": "2022-11-28",
+    ...extra
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+function isSafeRepoPath(path, allowEmpty) {
+  if (!path) return Boolean(allowEmpty);
+  if (path.length > 240 || path.includes("..") || path.startsWith("/") || path.includes("\\")) return false;
+  const lower = path.toLowerCase();
+  const forbiddenFragments = [".env", "keystore", ".jks", "google-services.json", ".git/", "secrets", "private_key"];
+  return !forbiddenFragments.some((frag) => lower.includes(frag));
+}
+
+function utf8ToBase64(text) {
+  const bytes = new TextEncoder().encode(String(text || ""));
+  return uint8ArrayToBase64(bytes);
+}
+
+function base64ToUtf8(b64) {
+  try {
+    const bin = atob(String(b64 || ""));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  } catch {
+    return "";
+  }
+}
+

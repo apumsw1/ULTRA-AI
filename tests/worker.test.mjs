@@ -1635,5 +1635,183 @@ test("Hybrid Free Brain: freeFirst routing, Modal DeepSeek OpenAI-compatible end
   }
 });
 
+test("Modal Proxy Auth headers (Modal-Key/Modal-Secret), Research dedup/verification, and /api/github/* allowlist & draft-PR safety", async () => {
+  const realFetch = globalThis.fetch;
+  let capturedModalHeaders = null;
+  let createdBranchPayload = null;
+  let createdPrPayload = null;
+  try {
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.endsWith("/v1/models")) {
+        return new Response(JSON.stringify({ data: [{ id: "deepseek-v4.1-flash" }] }), { status: 200 });
+      }
+      if (u.endsWith("/v1/chat/completions")) {
+        capturedModalHeaders = init.headers;
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ thoughtSummary: "OK", reply: "Modal proxy auth succeeded.", nextActionNeeded: false, toolCalls: [] }) } }]
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes("en.wikipedia.org")) {
+        return new Response(
+          JSON.stringify({
+            query: {
+              search: [
+                { title: "Kotlin", snippet: "Kotlin is a statically typed language" },
+                { title: "Kotlin", snippet: "Duplicate hit to dedupe" }
+              ]
+            }
+          }),
+          { status: 200 }
+        );
+      }
+      if (u.includes("api.duckduckgo.com")) {
+        return new Response(
+          JSON.stringify({
+            Heading: "Kotlin",
+            AbstractText: "Modern JVM & Android language",
+            AbstractURL: "https://kotlinlang.org"
+          }),
+          { status: 200 }
+        );
+      }
+      if (u === "https://api.github.com/repos/apumsw1/ULTRA-AI") {
+        return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+      }
+      if (u === "https://api.github.com/repos/apumsw1/ULTRA-AI/commits/main") {
+        return new Response(JSON.stringify({ sha: "abc123def456", commit: { message: "feat: base" } }), { status: 200 });
+      }
+      if (u.startsWith("https://api.github.com/repos/apumsw1/ULTRA-AI/actions/runs")) {
+        return new Response(JSON.stringify({ workflow_runs: [{ id: 1, name: "Build ULTRA AI APK", status: "completed", conclusion: "success", head_branch: "main" }] }), { status: 200 });
+      }
+      if (u === "https://api.github.com/repos/apumsw1/ULTRA-AI/git/ref/heads/main") {
+        return new Response(JSON.stringify({ object: { sha: "base-sha-999" } }), { status: 200 });
+      }
+      if (u === "https://api.github.com/repos/apumsw1/ULTRA-AI/git/refs" && init.method === "POST") {
+        createdBranchPayload = JSON.parse(init.body);
+        return new Response(JSON.stringify({ ref: createdBranchPayload.ref }), { status: 201 });
+      }
+      if (u.startsWith("https://api.github.com/repos/apumsw1/ULTRA-AI/contents/docs/EVOLUTION.md") && (!init.method || init.method === "GET")) {
+        return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+      }
+      if (u.startsWith("https://api.github.com/repos/apumsw1/ULTRA-AI/contents/docs/EVOLUTION.md") && init.method === "PUT") {
+        return new Response(JSON.stringify({ content: { path: "docs/EVOLUTION.md" } }), { status: 200 });
+      }
+      if (u === "https://api.github.com/repos/apumsw1/ULTRA-AI/pulls" && init.method === "POST") {
+        createdPrPayload = JSON.parse(init.body);
+        return new Response(JSON.stringify({ number: 42, html_url: "https://github.com/apumsw1/ULTRA-AI/pull/42", draft: true }), { status: 201 });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const env = makeBaseEnv({
+      MODAL_API_URL: "https://apumsw1--ep-deepseek-v4-1-flash-1017-server.us-west.modal.direct",
+      MODAL_KEY: "ak-test-key-123",
+      MODAL_SECRET: "as-test-secret-456",
+      GITHUB_TOKEN: "ghp_test_worker_only_token",
+      AI: {
+        run: async () => ({
+          response: JSON.stringify({
+            executiveSummary: "Kotlin is corroborated across sources.",
+            detailedFindings: "Wikipedia + DuckDuckGo match.",
+            contradictions: "",
+            limitations: "",
+            recommendations: ""
+          })
+        })
+      }
+    });
+
+    // 1. Modal Proxy Auth uses Modal-Key & Modal-Secret headers (not Authorization Bearer)
+    const modalRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/voice", {
+        method: "POST",
+        headers: { Authorization: "Bearer test-secret-token-123", "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: "modal", message: "Verify proxy auth" })
+      }),
+      env
+    );
+    assert.equal(modalRes.status, 200);
+    assert.equal(capturedModalHeaders["Modal-Key"], "ak-test-key-123");
+    assert.equal(capturedModalHeaders["Modal-Secret"], "as-test-secret-456");
+    assert.equal(capturedModalHeaders.Authorization, undefined);
+
+    // 2. Research deduplicates Wikipedia repeat and includes verification score
+    const researchRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/research", {
+        method: "POST",
+        headers: { Authorization: "Bearer test-secret-token-123", "Content-Type": "application/json" },
+        body: JSON.stringify({ query: "Kotlin", mode: "QUICK" })
+      }),
+      env
+    );
+    assert.equal(researchRes.status, 200);
+    const researchJson = await researchRes.json();
+    assert.equal(researchJson.citations.length, 2);
+    assert.equal(researchJson.verification.multiSourceCorroborated, true);
+    assert.equal(researchJson.verification.confidenceScore, 70);
+    assert.equal(researchJson.verification.confidenceLevel, "medium");
+
+    // 3. GitHub status & allowlist enforcement
+    const ghBadRepo = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/github/status?repo=other/repo", {
+        headers: { Authorization: "Bearer test-secret-token-123" }
+      }),
+      env
+    );
+    assert.equal(ghBadRepo.status, 403);
+
+    const ghStatusRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/github/status", {
+        headers: { Authorization: "Bearer test-secret-token-123" }
+      }),
+      env
+    );
+    assert.equal(ghStatusRes.status, 200);
+    const ghStatusJson = await ghStatusRes.json();
+    assert.equal(ghStatusJson.repository, "apumsw1/ULTRA-AI");
+    assert.equal(ghStatusJson.writeConfigured, true);
+
+    // 4. Restricted path rejected on read & propose-pr
+    const ghBlockedRead = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/github/read", {
+        method: "POST",
+        headers: { Authorization: "Bearer test-secret-token-123", "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "../.env" })
+      }),
+      env
+    );
+    assert.equal(ghBlockedRead.status, 422);
+
+    // 5. Draft PR opens on ultra-evo/* branch against main, never auto-merged
+    const ghPrRes = await worker.fetch(
+      new Request("https://ultra-ai-voice.ultraloader.workers.dev/api/github/propose-pr", {
+        method: "POST",
+        headers: { Authorization: "Bearer test-secret-token-123", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Improve documentation",
+          branchSlug: "docs-check",
+          description: "Autonomous evolution log",
+          changes: [{ path: "docs/EVOLUTION.md", content: "# Evolution Log\nVerified." }]
+        })
+      }),
+      env
+    );
+    assert.equal(ghPrRes.status, 201);
+    const ghPrJson = await ghPrRes.json();
+    assert.equal(ghPrJson.draft, true);
+    assert.equal(ghPrJson.autoMerged, false);
+    assert.ok(ghPrJson.branch.startsWith("ultra-evo/docs-check-"));
+    assert.ok(createdBranchPayload.ref.startsWith("refs/heads/ultra-evo/"));
+    assert.equal(createdPrPayload.base, "main");
+    assert.equal(createdPrPayload.draft, true);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
 
 

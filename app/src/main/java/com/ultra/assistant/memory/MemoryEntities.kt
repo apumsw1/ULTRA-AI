@@ -101,3 +101,31 @@ data class AutomationRuleEntity(
     val enabled: Boolean = true,
     val createdAtMillis: Long = System.currentTimeMillis()
 )
+
+@Entity(tableName = "development_memories")
+data class DevelopmentMemoryEntity(
+    @PrimaryKey val id: String,
+    val category: String, // BUG_PATTERN, OPTIMIZATION, ARCHITECTURE, FAILED_ATTEMPT, USER_INSIGHT
+    val title: String,
+    val summary: String,
+    val codeReference: String = "",
+    val impactScore: Int = 5, // 1..10
+    val createdAtMillis: Long = System.currentTimeMillis(),
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "evolution_history")
+data class EvolutionHistoryEntity(
+    @PrimaryKey val id: String,
+    val cycleId: String,
+    val stage: String, // ANALYZING, LEARNING, PLANNING, PROPOSING_PR, COMPLETED, PAUSED, FAILED
+    val status: String, // PENDING, RUNNING, PAUSED, COMPLETED, FAILED
+    val discoverySummary: String,
+    val proposalTitle: String = "",
+    val prBranch: String = "",
+    val prUrl: String = "",
+    val confidenceScore: Int = 0, // 0..100
+    val createdAtMillis: Long = System.currentTimeMillis(),
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
+

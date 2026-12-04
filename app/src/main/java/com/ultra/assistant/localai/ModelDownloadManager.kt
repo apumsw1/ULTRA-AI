@@ -79,84 +79,94 @@ class ModelDownloadManager(
 
         val partFile = modelManager.partialFileFor(spec)
         val targetFile = modelManager.modelFileFor(spec)
-        if (partFile.exists()) partFile.delete()
+        val existingOffset = if (partFile.exists() && partFile.isFile) partFile.length() else 0L
 
         _downloadState.value = ModelDownloadState(
             modelId = spec.id,
             status = DownloadStatus.DOWNLOADING,
-            bytesDownloaded = 0L,
+            bytesDownloaded = existingOffset,
             totalBytes = spec.expectedSizeBytes,
-            progress = 0f,
-            message = "Downloading ${spec.displayName}..."
+            progress = if (spec.expectedSizeBytes > 0L) (existingOffset.toFloat() / spec.expectedSizeBytes.toFloat()).coerceIn(0f, 1f) else 0f,
+            message = if (existingOffset > 0L) "Resuming ${spec.displayName}..." else "Downloading ${spec.displayName}..."
         )
 
-        val request = Request.Builder()
+        val requestBuilder = Request.Builder()
             .url(spec.downloadUrl)
             .header("User-Agent", "ULTRA-AI-Android/3.2")
             .get()
-            .build()
-        val call = httpClient.newCall(request)
+        if (existingOffset > 0L) {
+            requestBuilder.header("Range", "bytes=$existingOffset-")
+        }
+        val call = httpClient.newCall(requestBuilder.build())
         activeCall = call
 
         try {
             call.execute().use { response ->
-                if (!response.isSuccessful) {
+                if (!response.isSuccessful && response.code != 416) {
                     val msg = "Model download failed (HTTP ${response.code})"
                     _downloadState.value = ModelDownloadState(spec.id, DownloadStatus.FAILED, message = msg)
                     return@withContext Result.failure(IllegalStateException(msg))
                 }
-                val body = response.body ?: run {
-                    val msg = "Model server returned empty body"
-                    _downloadState.value = ModelDownloadState(spec.id, DownloadStatus.FAILED, message = msg)
-                    return@withContext Result.failure(IllegalStateException(msg))
-                }
-                val totalBytes = body.contentLength().takeIf { it > 0L } ?: spec.expectedSizeBytes
-                val digest = MessageDigest.getInstance("SHA-256")
-                var downloaded = 0L
-                val buffer = ByteArray(64 * 1024)
-                var lastEmitMs = 0L
 
-                body.byteStream().use { input ->
-                    FileOutputStream(partFile).use { output ->
-                        while (true) {
-                            if (!isActive || call.isCanceled()) {
-                                throw CancellationException("Model download cancelled")
-                            }
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            output.write(buffer, 0, read)
-                            digest.update(buffer, 0, read)
-                            downloaded += read
+                if (response.code != 416) {
+                    val body = response.body ?: run {
+                        val msg = "Model server returned empty body"
+                        _downloadState.value = ModelDownloadState(spec.id, DownloadStatus.FAILED, message = msg)
+                        return@withContext Result.failure(IllegalStateException(msg))
+                    }
+                    val appendMode = existingOffset > 0L && response.code == 206
+                    if (!appendMode && existingOffset > 0L) {
+                        partFile.delete()
+                    }
+                    val startingBytes = if (appendMode) existingOffset else 0L
+                    val remainingLen = body.contentLength().takeIf { it > 0L } ?: (spec.expectedSizeBytes - startingBytes).coerceAtLeast(1L)
+                    val totalBytes = if (appendMode) startingBytes + remainingLen else (body.contentLength().takeIf { it > 0L } ?: spec.expectedSizeBytes)
+                    var downloaded = startingBytes
+                    val buffer = ByteArray(64 * 1024)
+                    var lastEmitMs = 0L
 
-                            val now = System.currentTimeMillis()
-                            if (now - lastEmitMs >= 150L) {
-                                lastEmitMs = now
-                                val pct = if (totalBytes > 0L) (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
-                                _downloadState.value = ModelDownloadState(
-                                    modelId = spec.id,
-                                    status = DownloadStatus.DOWNLOADING,
-                                    bytesDownloaded = downloaded,
-                                    totalBytes = totalBytes,
-                                    progress = pct,
-                                    message = "Downloading ${spec.displayName} (${(pct * 100).toInt()}%)"
-                                )
+                    body.byteStream().use { input ->
+                        FileOutputStream(partFile, appendMode).use { output ->
+                            while (true) {
+                                if (!isActive || call.isCanceled()) {
+                                    throw CancellationException("Model download cancelled")
+                                }
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                output.write(buffer, 0, read)
+                                downloaded += read
+
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmitMs >= 150L) {
+                                    lastEmitMs = now
+                                    val pct = if (totalBytes > 0L) (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+                                    _downloadState.value = ModelDownloadState(
+                                        modelId = spec.id,
+                                        status = DownloadStatus.DOWNLOADING,
+                                        bytesDownloaded = downloaded,
+                                        totalBytes = totalBytes,
+                                        progress = pct,
+                                        message = "Downloading ${spec.displayName} (${(pct * 100).toInt()}%)"
+                                    )
+                                }
                             }
+                            output.fd.sync()
                         }
-                        output.fd.sync()
                     }
                 }
 
+                val finalSize = partFile.length()
                 _downloadState.value = ModelDownloadState(
                     modelId = spec.id,
                     status = DownloadStatus.VERIFYING,
-                    bytesDownloaded = downloaded,
-                    totalBytes = totalBytes,
+                    bytesDownloaded = finalSize,
+                    totalBytes = finalSize,
                     progress = 1f,
                     message = "Verifying GGUF SHA-256 integrity..."
                 )
 
                 val expectedHash = expectedSha256Override?.takeIf { it.isNotBlank() } ?: spec.sha256
-                val actualHash = digest.digest().joinToString("") { "%02x".format(it) }
+                val actualHash = modelManager.computeSha256(partFile)
                 if (!actualHash.equals(expectedHash, ignoreCase = true)) {
                     partFile.delete()
                     val msg = "Downloaded file checksum mismatch (${actualHash.take(12)}). Corrupted file deleted."
@@ -175,7 +185,7 @@ class ModelDownloadManager(
                     partFile.copyTo(targetFile, overwrite = true)
                     partFile.delete()
                 }
-                modelManager.refreshInstalledModels()
+                modelManager.markSha256Verified(spec, targetFile, actualHash)
                 val installed = InstalledLocalModel(
                     spec = spec,
                     file = targetFile,
@@ -197,9 +207,8 @@ class ModelDownloadManager(
             _downloadState.value = ModelDownloadState(spec.id, DownloadStatus.CANCELLED, message = "Download cancelled")
             throw ce
         } catch (t: Throwable) {
-            partFile.delete()
             val msg = t.message ?: "Model download failed"
-            _downloadState.value = ModelDownloadState(spec.id, DownloadStatus.FAILED, message = msg)
+            _downloadState.value = ModelDownloadState(spec.id, DownloadStatus.FAILED, bytesDownloaded = partFile.length(), totalBytes = spec.expectedSizeBytes, message = msg)
             Result.failure(t)
         } finally {
             activeCall = null

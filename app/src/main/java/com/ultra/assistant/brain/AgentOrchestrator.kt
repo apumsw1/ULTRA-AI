@@ -1,5 +1,6 @@
 package com.ultra.assistant.brain
 
+import com.ultra.assistant.evolution.LivingAgentState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,6 +33,7 @@ data class ThinkingStep(
 
 data class BrainTelemetryState(
     val activeAgent: AgentRole = AgentRole.COMMUNICATION,
+    val livingState: LivingAgentState = LivingAgentState.IDLE,
     val brainHealth: String = "Optimal",
     val currentTask: String = "Standby — awaiting voice or text command",
     val lastDetectedLanguage: String = "Auto",
@@ -49,6 +51,10 @@ class AgentOrchestrator {
         if (engineLabel.isNotBlank()) {
             _telemetry.value = _telemetry.value.copy(activeBrainEngine = engineLabel.take(64))
         }
+    }
+
+    fun updateLivingState(state: LivingAgentState) {
+        _telemetry.value = _telemetry.value.copy(livingState = state)
     }
 
     fun selectPrimaryAgent(intent: IntentAnalysis, input: String): AgentRole {
@@ -87,8 +93,16 @@ class AgentOrchestrator {
         tone: EmotionalTone,
         steps: List<ThinkingStep>
     ) {
+        val mappedLiving = when (primaryAgent) {
+            AgentRole.RESEARCH -> LivingAgentState.RESEARCHING
+            AgentRole.CODING -> LivingAgentState.CODING
+            AgentRole.ANDROID_CONTROL, AgentRole.PLANNING -> LivingAgentState.EXECUTING
+            AgentRole.VOICE -> LivingAgentState.LISTENING
+            else -> LivingAgentState.THINKING
+        }
         _telemetry.value = _telemetry.value.copy(
             activeAgent = primaryAgent,
+            livingState = mappedLiving,
             currentTask = task.take(100),
             lastDetectedLanguage = detectedLanguage,
             lastEmotionalTone = tone.label,
@@ -114,6 +128,7 @@ class AgentOrchestrator {
 
     fun finishTurn(taskSummary: String = "Standby — ready for next command") {
         _telemetry.value = _telemetry.value.copy(
+            livingState = LivingAgentState.IDLE,
             currentTask = taskSummary.take(100)
         )
     }

@@ -36,10 +36,7 @@ class OllamaClient(
                 .url(modelsUrl)
                 .header("Accept", "application/json")
                 .get()
-            val cleanToken = UltraSettings.sanitizeOptionalApiToken(authToken)
-            if (cleanToken.isNotEmpty()) {
-                reqBuilder.header("Authorization", "Bearer $cleanToken")
-            }
+            applyEndpointAuthHeaders(reqBuilder, normalizedBase, authToken)
             httpClient.newCall(reqBuilder.build()).execute().use { res ->
                 val raw = res.body?.string().orEmpty()
                 if (!res.isSuccessful) {
@@ -110,9 +107,7 @@ class OllamaClient(
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
             .post(payload.toString().toRequestBody(jsonMediaType))
-        if (cleanToken.isNotEmpty()) {
-            reqBuilder.header("Authorization", "Bearer $cleanToken")
-        }
+        applyEndpointAuthHeaders(reqBuilder, normalizedBase, authToken)
 
         try {
             httpClient.newCall(reqBuilder.build()).execute().use { res ->
@@ -146,6 +141,28 @@ class OllamaClient(
         } catch (t: Throwable) {
             throw BrainErrorClassifier.classifyThrowable(BrainEngineId.OLLAMA, t)
         }
+    }
+
+    private fun applyEndpointAuthHeaders(
+        reqBuilder: Request.Builder,
+        endpoint: String,
+        rawAuthToken: String
+    ) {
+        val cleanToken = UltraSettings.sanitizeOptionalApiToken(rawAuthToken)
+        if (cleanToken.isEmpty()) return
+        val colonIdx = cleanToken.indexOf(':')
+        val isModalEndpoint = endpoint.contains("modal.direct", ignoreCase = true) ||
+            endpoint.contains("modal.run", ignoreCase = true)
+        if (colonIdx > 0 && colonIdx < cleanToken.length - 1 && (isModalEndpoint || cleanToken.startsWith("ak-"))) {
+            val modalKey = cleanToken.substring(0, colonIdx).trim()
+            val modalSecret = cleanToken.substring(colonIdx + 1).trim()
+            if (modalKey.isNotEmpty() && modalSecret.isNotEmpty()) {
+                reqBuilder.header("Modal-Key", modalKey)
+                reqBuilder.header("Modal-Secret", modalSecret)
+                return
+            }
+        }
+        reqBuilder.header("Authorization", "Bearer $cleanToken")
     }
 
     private fun parseErrorMessage(rawBody: String, fallback: String): String {

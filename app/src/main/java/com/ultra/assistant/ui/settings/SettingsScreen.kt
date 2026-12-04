@@ -117,6 +117,7 @@ fun SettingsScreen(
     onUpdateWakePhrase: (String) -> Unit,
     onUpdateVoiceTuning: (Float, Float) -> Unit,
     onUpdateVoiceVolume: (Float) -> Unit,
+    onUpdateVoiceGreetingEnabled: (Boolean) -> Unit = {},
     onTestVoice: () -> Unit,
     onUpdateAppearance: (ChatBackgroundStyle, UltraThemeStyle, Boolean) -> Unit,
     onUpdateBehavior: (Boolean, Boolean, Boolean) -> Unit,
@@ -584,6 +585,11 @@ fun SettingsScreen(
                     label = "Auto-Speak Typed Chat Replies",
                     checked = settings.autoSpeakChatReplies,
                     onCheckedChange = onUpdateAutoSpeakChatReplies
+                )
+                SettingsSwitchRow(
+                    label = "Voice Welcome Greeting on Launch",
+                    checked = settings.voiceGreetingEnabled,
+                    onCheckedChange = onUpdateVoiceGreetingEnabled
                 )
                 SettingsSwitchRow(
                     label = "Continuous Voice Listening",

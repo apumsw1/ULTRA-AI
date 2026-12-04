@@ -5,4 +5,10 @@
     <string name="notification_listener_label">ULTRA AI Notification Reader</string>
     <string name="free_brain_title">Hybrid Free Brain Hub</string>
     <string name="free_brain_subtitle">Multi-engine routing: Local GGUF, Workers AI, Ollama &amp; Modal DeepSeek</string>
+    <string name="living_agent_orb_desc">ULTRA AI living neural core, tap to interact or replay welcome greeting</string>
+    <string name="toggle_greeting_voice">Toggle spoken welcome greeting</string>
+    <string name="home_living_welcome">Hello, I am %1$s — ready to think, research, evolve, and assist.</string>
+    <string name="home_living_welcome_named">Hello %1$s, I am %2$s — ready to think, research, evolve, and assist.</string>
+    <string name="home_living_greeting_speech">Hello %1$s. ULTRA AI is online and ready to assist.</string>
+    <string name="home_living_greeting_speech_anon">Hello. ULTRA AI is ready to assist you.</string>
 </resources>

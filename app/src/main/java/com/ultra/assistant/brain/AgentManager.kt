@@ -293,6 +293,7 @@ class AgentManager(
             val initialPlan = taskPlanner.buildPlan(initialDecision)
             if (initialPlan.isNotEmpty()) {
                 _voicePhase.value = "EXECUTING_ACTION"
+                agentOrchestrator.updateLivingState(com.ultra.assistant.evolution.LivingAgentState.EXECUTING)
             }
             for (call in initialPlan) {
                 if (stopRequested) break

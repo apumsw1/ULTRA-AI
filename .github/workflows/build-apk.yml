@@ -37,6 +37,9 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
+          cache-disabled: false
+          cache-read-only: false
+          gradle-home-cache-cleanup: true
 
       - name: Materialize debug.keystore
         run: |
@@ -97,25 +100,101 @@ jobs:
           BASE_PATH="org/robolectric/android-all-instrumented/16-robolectric-13921718-i7"
           if [ ! -s "$DEST/$JAR" ]; then
             curl -fSL --retry 5 --retry-delay 3 --retry-all-errors -A "Mozilla/5.0" \
-              "https://repo1.maven.org/maven2/$BASE_PATH/$JAR" -o "$DEST/$JAR" \
+              "https://maven-central.storage-download.googleapis.com/maven2/$BASE_PATH/$JAR" -o "$DEST/$JAR" \
               || curl -fSL --retry 5 --retry-delay 3 --retry-all-errors -A "Mozilla/5.0" \
-              "https://maven-central.storage-download.googleapis.com/maven2/$BASE_PATH/$JAR" -o "$DEST/$JAR"
+              "https://repo1.maven.org/maven2/$BASE_PATH/$JAR" -o "$DEST/$JAR"
           fi
           if [ ! -s "$DEST/$POM" ]; then
             curl -fSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" \
-              "https://repo1.maven.org/maven2/$BASE_PATH/$POM" -o "$DEST/$POM" \
+              "https://maven-central.storage-download.googleapis.com/maven2/$BASE_PATH/$POM" -o "$DEST/$POM" \
               || curl -fSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" \
-              "https://maven-central.storage-download.googleapis.com/maven2/$BASE_PATH/$POM" -o "$DEST/$POM" || true
+              "https://repo1.maven.org/maven2/$BASE_PATH/$POM" -o "$DEST/$POM" || true
           fi
 
+      - name: Resolve Gradle Dependencies with Backoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG_FILE="$(mktemp)"
+          trap 'rm -f "$LOG_FILE"' EXIT
+          BACKOFF=5
+          for attempt in 1 2 3 4; do
+            echo "Dependency resolution attempt ${attempt}/4..."
+            if gradle --no-daemon --no-configuration-cache --max-workers=2 :app:dependencies --configuration debugUnitTestRuntimeClasspath --console=plain >"$LOG_FILE" 2>&1; then
+              tail -n 30 "$LOG_FILE"
+              exit 0
+            fi
+            cat "$LOG_FILE"
+            if grep -qiE "429|Too Many Requests|502|503|504|Could not GET|Could not HEAD|Read timed out|Connection reset|Premature end of Content-Length" "$LOG_FILE"; then
+              if [ "$attempt" -lt 4 ]; then
+                echo "Transient Maven/network error detected. Sleeping ${BACKOFF}s before retry..."
+                sleep "$BACKOFF"
+                BACKOFF=$((BACKOFF * 3))
+                continue
+              fi
+            fi
+            exit 1
+          done
+
       - name: Run Android Lint (Debug)
-        run: gradle --no-daemon lintDebug --stacktrace --console=plain
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG_FILE="$(mktemp)"
+          trap 'rm -f "$LOG_FILE"' EXIT
+          BACKOFF=5
+          for attempt in 1 2 3; do
+            if gradle --no-daemon --no-configuration-cache --max-workers=2 --build-cache lintDebug --stacktrace --console=plain 2>&1 | tee "$LOG_FILE"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ] && grep -qiE "429|Too Many Requests|502|503|504|Could not GET|Could not HEAD|Read timed out|Connection reset" "$LOG_FILE"; then
+              echo "Transient Maven/network error during lintDebug. Retrying in ${BACKOFF}s..."
+              sleep "$BACKOFF"
+              BACKOFF=$((BACKOFF * 3))
+              continue
+            fi
+            exit 1
+          done
 
       - name: Run Unit & Robolectric Tests
-        run: gradle --no-daemon testDebugUnitTest --stacktrace --console=plain
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG_FILE="$(mktemp)"
+          trap 'rm -f "$LOG_FILE"' EXIT
+          BACKOFF=5
+          for attempt in 1 2 3; do
+            if gradle --no-daemon --no-configuration-cache --max-workers=2 --build-cache testDebugUnitTest --stacktrace --console=plain 2>&1 | tee "$LOG_FILE"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ] && grep -qiE "429|Too Many Requests|502|503|504|Could not GET|Could not HEAD|Read timed out|Connection reset" "$LOG_FILE"; then
+              echo "Transient Maven/network error during testDebugUnitTest. Retrying in ${BACKOFF}s..."
+              sleep "$BACKOFF"
+              BACKOFF=$((BACKOFF * 3))
+              continue
+            fi
+            exit 1
+          done
 
       - name: Build Debug APK
-        run: gradle --no-daemon assembleDebug --stacktrace --console=plain
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG_FILE="$(mktemp)"
+          trap 'rm -f "$LOG_FILE"' EXIT
+          BACKOFF=5
+          for attempt in 1 2 3; do
+            if gradle --no-daemon --no-configuration-cache --max-workers=2 --build-cache assembleDebug --stacktrace --console=plain 2>&1 | tee "$LOG_FILE"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ] && grep -qiE "429|Too Many Requests|502|503|504|Could not GET|Could not HEAD|Read timed out|Connection reset" "$LOG_FILE"; then
+              echo "Transient Maven/network error during assembleDebug. Retrying in ${BACKOFF}s..."
+              sleep "$BACKOFF"
+              BACKOFF=$((BACKOFF * 3))
+              continue
+            fi
+            exit 1
+          done
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
@@ -146,7 +225,24 @@ jobs:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: gradle --no-daemon assembleRelease --stacktrace --console=plain
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG_FILE="$(mktemp)"
+          trap 'rm -f "$LOG_FILE"' EXIT
+          BACKOFF=5
+          for attempt in 1 2 3; do
+            if gradle --no-daemon --no-configuration-cache --max-workers=2 --build-cache assembleRelease --stacktrace --console=plain 2>&1 | tee "$LOG_FILE"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ] && grep -qiE "429|Too Many Requests|502|503|504|Could not GET|Could not HEAD|Read timed out|Connection reset" "$LOG_FILE"; then
+              echo "Transient Maven/network error during assembleRelease. Retrying in ${BACKOFF}s..."
+              sleep "$BACKOFF"
+              BACKOFF=$((BACKOFF * 3))
+              continue
+            fi
+            exit 1
+          done
 
       - name: Upload Release APK
         if: steps.release_signing.outputs.ready == 'true'

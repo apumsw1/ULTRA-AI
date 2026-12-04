@@ -36,6 +36,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -81,8 +82,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ultra.assistant.R
@@ -91,12 +94,16 @@ import com.ultra.assistant.brain.WorkerHealthSnapshot
 import com.ultra.assistant.data.AiOperatingMode
 import com.ultra.assistant.data.AiSpeedProfile
 import com.ultra.assistant.data.UltraSettings
+import com.ultra.assistant.evolution.LivingAgentState
 import com.ultra.assistant.memory.ConversationMessageEntity
 import com.ultra.assistant.memory.ConversationSessionEntity
 import com.ultra.assistant.permissions.PermissionAuditSnapshot
 import com.ultra.assistant.tools.PermissionRequirement
+import com.ultra.assistant.ui.components.LivingAgentCanvas
+import com.ultra.assistant.ui.components.StatusPill
 import com.ultra.assistant.ui.theme.AmberWarning
 import com.ultra.assistant.ui.theme.ArcCyan
+import com.ultra.assistant.ui.theme.CrimsonAlert
 import com.ultra.assistant.ui.theme.EmeraldVerified
 import com.ultra.assistant.ui.theme.NeuralViolet
 
@@ -139,7 +146,11 @@ fun HomeScreen(
     onRequestAllRuntimePermissions: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenBrainScreen: () -> Unit = {},
-    onSubmitFeedback: (Boolean, String) -> Unit = { _, _ -> }
+    onSubmitFeedback: (Boolean, String) -> Unit = { _, _ -> },
+    livingAgentState: LivingAgentState = LivingAgentState.IDLE,
+    voiceLevel: Float = 0f,
+    onToggleVoiceGreetingMute: () -> Unit = {},
+    onTapLivingAgent: () -> Unit = {}
 ) {
     var commandText by rememberSaveable { mutableStateOf("") }
     var showHistorySheet by remember { mutableStateOf(false) }
@@ -535,46 +546,105 @@ fun HomeScreen(
             }
         }
 
-        // Main Chat Message Stream
+        // Main Chat Message Stream / Living Agent Hero
         if (conversations.isEmpty() && !isBusy && !isStreaming && streamingReply.isBlank()) {
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp),
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
+                    modifier = Modifier.widthIn(max = 560.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_ultra_avatar),
-                        contentDescription = "ULTRA AI Core",
-                        contentScale = ContentScale.Crop,
+                    val livingStateAccent = when (livingAgentState) {
+                        LivingAgentState.IDLE -> ArcCyan
+                        LivingAgentState.LISTENING -> ArcCyan
+                        LivingAgentState.THINKING -> NeuralViolet
+                        LivingAgentState.RESEARCHING -> ArcCyan
+                        LivingAgentState.CODING -> EmeraldVerified
+                        LivingAgentState.EXECUTING -> EmeraldVerified
+                        LivingAgentState.SPEAKING -> EmeraldVerified
+                        LivingAgentState.ERROR -> CrimsonAlert
+                    }
+
+                    Box(
                         modifier = Modifier
-                            .size(84.dp)
+                            .size(152.dp)
                             .clip(CircleShape)
-                            .border(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f), CircleShape)
-                    )
+                            .clickable(onClick = onTapLivingAgent)
+                            .testTag("home_living_agent_orb"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        LivingAgentCanvas(
+                            livingState = livingAgentState,
+                            voiceLevel = voiceLevel,
+                            contentDesc = stringResource(R.string.living_agent_orb_desc),
+                            modifier = Modifier.size(148.dp)
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        StatusPill(
+                            label = "${settings.assistantName} • ${livingAgentState.label.uppercase()}",
+                            color = livingStateAccent
+                        )
+                        IconButton(
+                            onClick = onToggleVoiceGreetingMute,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("home_greeting_mute_button")
+                        ) {
+                            Icon(
+                                imageVector = if (settings.voiceGreetingEnabled) {
+                                    Icons.AutoMirrored.Filled.VolumeUp
+                                } else {
+                                    Icons.AutoMirrored.Filled.VolumeOff
+                                },
+                                contentDescription = stringResource(R.string.toggle_greeting_voice),
+                                tint = if (settings.voiceGreetingEnabled) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+                    }
+
                     Text(
                         text = if (settings.userDisplayName.isNotBlank()) {
-                            "How can I help you today, ${settings.userDisplayName}?"
+                            stringResource(
+                                R.string.home_living_welcome_named,
+                                settings.userDisplayName,
+                                settings.assistantName
+                            )
                         } else {
-                            "How can I help you today?"
+                            stringResource(
+                                R.string.home_living_welcome,
+                                settings.assistantName
+                            )
                         },
-                        style = MaterialTheme.typography.headlineMedium,
+                        style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onBackground
+                        color = MaterialTheme.colorScheme.onBackground,
+                        textAlign = TextAlign.Center
                     )
                     Text(
                         text = if (effectiveOnline) {
-                            "ChatGPT-level thinking + Jarvis autonomous in-app phone control in English, বাংলা, or हिन्दी."
+                            "Hybrid Free Brain active ($lastUsedProvider) • Multilingual EN / বাংলা / हिन्दी + autonomous self-evolution."
                         } else {
-                            "Offline Local Mode active. I can launch apps, navigate inside screens, convert units, calculate, and check battery/storage."
+                            "Offline Local Mode active. On-device AI, app launch, UI navigation, math & battery/storage ready."
                         },
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
                     )
 
                     val starters = listOf(

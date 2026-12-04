@@ -156,11 +156,14 @@ class HybridFreeBrainTest {
         }
     )
 
-    private fun writeValidGgufDummy(modelId: String): File {
+    private fun writeValidGgufDummy(modelId: String, markVerified: Boolean = true): File {
         val spec = LocalModelCatalog.findById(modelId)!!
         val file = File(modelsTempDir, spec.fileName)
         file.outputStream().use { out ->
             out.write(byteArrayOf('G'.code.toByte(), 'G'.code.toByte(), 'U'.code.toByte(), 'F'.code.toByte(), 3, 0, 0, 0))
+        }
+        if (markVerified) {
+            LocalModelManager(context, modelsTempDir).markSha256Verified(spec, file, spec.sha256)
         }
         return file
     }

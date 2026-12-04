@@ -146,3 +146,46 @@ interface AutomationRuleDao {
     @Query("DELETE FROM automation_rules WHERE id = :id")
     suspend fun deleteById(id: String)
 }
+
+@Dao
+interface DevelopmentMemoryDao {
+    @Query("SELECT * FROM development_memories ORDER BY impactScore DESC, updatedAtMillis DESC LIMIT :limit")
+    fun observeAll(limit: Int = 80): Flow<List<DevelopmentMemoryEntity>>
+
+    @Query("SELECT * FROM development_memories ORDER BY impactScore DESC, updatedAtMillis DESC LIMIT :limit")
+    suspend fun getAll(limit: Int = 80): List<DevelopmentMemoryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(item: DevelopmentMemoryEntity)
+
+    @Query("DELETE FROM development_memories WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM development_memories")
+    suspend fun clearAll()
+}
+
+@Dao
+interface EvolutionHistoryDao {
+    @Query("SELECT * FROM evolution_history ORDER BY updatedAtMillis DESC LIMIT :limit")
+    fun observeRecent(limit: Int = 40): Flow<List<EvolutionHistoryEntity>>
+
+    @Query("SELECT * FROM evolution_history ORDER BY updatedAtMillis DESC LIMIT :limit")
+    suspend fun getRecent(limit: Int = 40): List<EvolutionHistoryEntity>
+
+    @Query("SELECT * FROM evolution_history WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): EvolutionHistoryEntity?
+
+    @Query("SELECT * FROM evolution_history WHERE status IN ('PENDING', 'RUNNING', 'PAUSED') ORDER BY updatedAtMillis DESC LIMIT 1")
+    suspend fun getResumable(): EvolutionHistoryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: EvolutionHistoryEntity)
+
+    @Query("UPDATE evolution_history SET status = :status, stage = :stage, updatedAtMillis = :updatedAtMillis WHERE id = :id")
+    suspend fun updateStatus(id: String, status: String, stage: String, updatedAtMillis: Long)
+
+    @Query("DELETE FROM evolution_history")
+    suspend fun clearAll()
+}
+

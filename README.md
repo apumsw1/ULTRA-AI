@@ -44,13 +44,15 @@ ULTRA AI is an integrated, tool-using Android AI agent built with Kotlin and Jet
 npx wrangler secret put ULTRA_AUTH_TOKEN
 npx wrangler secret put GEMINI_API_KEY
 npx wrangler secret put OPENAI_API_KEY
+# Optional Modal DeepSeek Proxy Auth & Autonomous GitHub PR proxy secrets:
+# npx wrangler secret put MODAL_KEY
+# npx wrangler secret put MODAL_SECRET
+# npx wrangler secret put GITHUB_TOKEN
 
-# 2. Optional D1 & KV setup (create real IDs before uncommenting bindings in wrangler.toml)
-# npx wrangler d1 create ultra_ai_db
-# npx wrangler d1 migrations apply ultra_ai_db --remote
-# npx wrangler kv namespace create ULTRA_KV
+# Existing Cloudflare D1 (ultra-loader-db) and ULTRA_KV are already bound in wrangler.toml.
+# Never create a duplicate DB or wipe existing tables.
 
-# 3. Verify & deploy Worker
+# 2. Verify & deploy Worker
 npm run check && npm test
 npx wrangler deploy
 ```

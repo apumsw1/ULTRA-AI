@@ -4,7 +4,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.media.AudioManager
 import android.os.Bundle
+import android.speech.tts.TextToSpeech
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -49,6 +51,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,6 +76,7 @@ import androidx.navigation.compose.rememberNavController
 import com.ultra.assistant.data.AiOperatingMode
 import com.ultra.assistant.data.AiSpeedProfile
 import com.ultra.assistant.data.UltraSettings
+import com.ultra.assistant.evolution.LivingAgentState
 import com.ultra.assistant.firebase.configureAppCheck
 import com.ultra.assistant.firebase.onGoogleSignInClicked
 import com.ultra.assistant.firebase.signOut
@@ -93,6 +97,7 @@ import com.ultra.assistant.ui.settings.SettingsScreen
 import com.ultra.assistant.ui.theme.UltraTheme
 import com.ultra.assistant.ui.tools.ToolsAndControlScreen
 import com.ultra.assistant.ui.voice.VoiceScreen
+import com.ultra.assistant.voice.VoiceAudioController
 
 object UltraRoutes {
     const val HOME = "home"
@@ -265,6 +270,12 @@ fun UltraAuthenticatedShell(
     val connectionTestResults by viewModel.connectionTestResults.collectAsStateWithLifecycle()
     val discoveredOllamaModels by viewModel.discoveredOllamaModels.collectAsStateWithLifecycle()
     val isTestingConnections by viewModel.isTestingConnections.collectAsStateWithLifecycle()
+    val evolutionLivingState by viewModel.evolutionLivingState.collectAsStateWithLifecycle()
+    val evolutionCycleState by viewModel.evolutionCycleState.collectAsStateWithLifecycle()
+    val gitHubRepoStatus by viewModel.gitHubRepoStatus.collectAsStateWithLifecycle()
+    val developmentMemories by viewModel.developmentMemories.collectAsStateWithLifecycle()
+    val evolutionHistory by viewModel.evolutionHistory.collectAsStateWithLifecycle()
+    val voiceLevel by VoiceAssistantService.voiceLevelFlow.collectAsStateWithLifecycle()
     val authScope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
     val handleGoogleSignIn: () -> Unit = {
@@ -296,6 +307,79 @@ fun UltraAuthenticatedShell(
     var lastRecognizedText by remember { mutableStateOf("") }
     var lastAgentReply by remember { mutableStateOf("") }
     var pendingDotLaunch by remember { mutableStateOf(false) }
+    var hasSpokenLaunchGreeting by rememberSaveable { mutableStateOf(false) }
+
+    val greetingAudioController = remember(context) { VoiceAudioController(context.applicationContext) }
+    val launchTtsHolder = remember { arrayOfNulls<TextToSpeech>(1) }
+    DisposableEffect(context) {
+        onDispose {
+            runCatching { launchTtsHolder[0]?.stop() }
+            runCatching { launchTtsHolder[0]?.shutdown() }
+            launchTtsHolder[0] = null
+        }
+    }
+    val speakGreetingWithPlatformTts: (UltraSettings) -> Unit = { s ->
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val ringerNormal = am == null || am.ringerMode == AudioManager.RINGER_MODE_NORMAL
+        if (s.voiceGreetingEnabled && ringerNormal && !VoiceAssistantService.isRunning) {
+            val greetingLine = if (s.userDisplayName.isNotBlank()) {
+                context.getString(R.string.home_living_greeting_speech, s.userDisplayName)
+            } else {
+                context.getString(R.string.home_living_greeting_speech_anon)
+            }
+            runCatching {
+                launchTtsHolder[0]?.stop()
+                launchTtsHolder[0]?.shutdown()
+                var createdTts: TextToSpeech? = null
+                createdTts = TextToSpeech(context.applicationContext) { status ->
+                    val ttsInstance = createdTts
+                    if (status == TextToSpeech.SUCCESS && ttsInstance != null) {
+                        greetingAudioController.speakNaturally(
+                            tts = ttsInstance,
+                            rawText = greetingLine,
+                            languageSetting = s.language,
+                            gender = s.voiceGender,
+                            speed = s.voiceSpeed,
+                            userPitch = s.voicePitch,
+                            volume = s.voiceVolume,
+                            preferOffline = s.operatingMode == AiOperatingMode.OFFLINE,
+                            explicitVoiceName = null,
+                            flushQueue = true,
+                            utterancePrefix = "ultra_launch_greeting"
+                        )
+                    }
+                }
+                launchTtsHolder[0] = createdTts
+            }
+        }
+    }
+
+    LaunchedEffect(settings.voiceGreetingEnabled) {
+        if (!hasSpokenLaunchGreeting && settings.voiceGreetingEnabled && conversations.isEmpty()) {
+            hasSpokenLaunchGreeting = true
+            speakGreetingWithPlatformTts(settings)
+        }
+    }
+
+    val livingAgentState = remember(
+        evolutionLivingState,
+        voiceState,
+        isSessionListening,
+        isBusy,
+        isStreaming,
+        brainTelemetry.livingState
+    ) {
+        when {
+            evolutionLivingState != null -> evolutionLivingState!!
+            voiceState.equals("ERROR", true) -> LivingAgentState.ERROR
+            voiceState.equals("SPEAKING", true) -> LivingAgentState.SPEAKING
+            isSessionListening || voiceState.equals("LISTENING", true) || voiceState.equals("USER_SPEAKING", true) ->
+                LivingAgentState.LISTENING
+            isBusy || isStreaming ->
+                if (brainTelemetry.livingState != LivingAgentState.IDLE) brainTelemetry.livingState else LivingAgentState.THINKING
+            else -> LivingAgentState.IDLE
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(statusBanner) {
@@ -730,7 +814,25 @@ fun UltraAuthenticatedShell(
                                             restoreState = true
                                         }
                                     },
-                                    onSubmitFeedback = viewModel::submitFeedbackRating
+                                    onSubmitFeedback = viewModel::submitFeedbackRating,
+                                    livingAgentState = livingAgentState,
+                                    voiceLevel = voiceLevel,
+                                    onToggleVoiceGreetingMute = {
+                                        val nextEnabled = !settings.voiceGreetingEnabled
+                                        viewModel.updateVoiceGreetingEnabled(nextEnabled)
+                                        if (!nextEnabled) {
+                                            runCatching { launchTtsHolder[0]?.stop() }
+                                        }
+                                    },
+                                    onTapLivingAgent = {
+                                        if (isSessionListening) {
+                                            stopVoiceAssistant()
+                                        } else if (PermissionManager.hasMicrophone(context)) {
+                                            startVoiceAssistant()
+                                        } else {
+                                            speakGreetingWithPlatformTts(settings)
+                                        }
+                                    }
                                 )
                             }
                             composable(UltraRoutes.BRAIN) {
@@ -763,7 +865,20 @@ fun UltraAuthenticatedShell(
                                         navController.navigate(UltraRoutes.FREE_BRAIN) {
                                             launchSingleTop = true
                                         }
-                                    }
+                                    },
+                                    evolutionCycleState = evolutionCycleState,
+                                    gitHubRepoStatus = gitHubRepoStatus,
+                                    developmentMemories = developmentMemories,
+                                    evolutionHistory = evolutionHistory,
+                                    onRunEvolutionCycle = viewModel::runEvolutionCycleNow,
+                                    onPauseEvolutionCycle = viewModel::pauseEvolutionCycle,
+                                    onResumeEvolutionCycle = viewModel::resumeEvolutionCycle,
+                                    onCancelEvolutionCycle = viewModel::cancelEvolutionCycle,
+                                    onRefreshGitHubStatus = viewModel::refreshGitHubStatus,
+                                    onProposeDraftPr = viewModel::proposeDraftPrForDiscovery,
+                                    onSaveGitHubToken = viewModel::saveRuntimeGitHubToken,
+                                    onClearGitHubToken = viewModel::clearRuntimeGitHubToken,
+                                    onUpdateEvolutionConfig = viewModel::updateEvolutionConfig
                                 )
                             }
                             composable(UltraRoutes.VOICE) {
@@ -893,6 +1008,7 @@ fun UltraAuthenticatedShell(
                                     onUpdateWakePhrase = viewModel::updateWakePhrase,
                                     onUpdateVoiceTuning = viewModel::updateVoiceTuning,
                                     onUpdateVoiceVolume = viewModel::updateVoiceVolume,
+                                    onUpdateVoiceGreetingEnabled = viewModel::updateVoiceGreetingEnabled,
                                     onTestVoice = testVoicePreview,
                                     onUpdateAppearance = viewModel::updateAppearanceConfig,
                                     onUpdateBehavior = { floating, continuous, callConfirm ->

@@ -27,7 +27,10 @@ data class ResearchReport(
     val limitations: String,
     val recommendations: String,
     val providerLabel: String,
-    val createdAtMillis: Long = System.currentTimeMillis()
+    val createdAtMillis: Long = System.currentTimeMillis(),
+    val confidenceScore: Int = 0,
+    val confidenceLevel: String = "",
+    val multiSourceCorroborated: Boolean = false
 )
 
 sealed interface ResearchUiState {

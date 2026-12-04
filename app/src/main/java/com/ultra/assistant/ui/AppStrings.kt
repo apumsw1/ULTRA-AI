@@ -34,7 +34,8 @@ data class UiCopy(
     val brainTabAgents: String,
     val brainTabResearch: String,
     val brainTabMemory: String,
-    val brainTabAwareness: String
+    val brainTabAwareness: String,
+    val brainTabEvolution: String
 )
 
 object AppStrings {
@@ -79,7 +80,8 @@ object AppStrings {
         brainTabAgents = "Agents",
         brainTabResearch = "Research",
         brainTabMemory = "Memory",
-        brainTabAwareness = "System"
+        brainTabAwareness = "System",
+        brainTabEvolution = "Evolution"
     )
 
     private val bengali = UiCopy(
@@ -114,7 +116,8 @@ object AppStrings {
         brainTabAgents = "এজেন্টস",
         brainTabResearch = "রিসার্চ",
         brainTabMemory = "মেমোরি",
-        brainTabAwareness = "সিস্টেম"
+        brainTabAwareness = "সিস্টেম",
+        brainTabEvolution = "ইভোলিউশন"
     )
 
     private val hindi = UiCopy(
@@ -149,6 +152,7 @@ object AppStrings {
         brainTabAgents = "एजेंट्स",
         brainTabResearch = "रिसर्च",
         brainTabMemory = "मेमोरी",
-        brainTabAwareness = "सिस्टम"
+        brainTabAwareness = "सिस्टम",
+        brainTabEvolution = "इवोल्यूशन"
     )
 }

@@ -191,12 +191,14 @@ class ResearchEngine(
                     return@withContext Result.failure(IllegalStateException(cleanErr))
                 }
                 val citationsArr = json.optJSONArray("citations") ?: JSONArray()
+                val seenUrls = linkedSetOf<String>()
                 val citations = mutableListOf<ResearchCitation>()
                 for (i in 0 until citationsArr.length()) {
                     val c = citationsArr.optJSONObject(i) ?: continue
                     val title = c.optString("title").trim()
                     val url = c.optString("url").trim()
-                    if (title.isNotBlank() && url.startsWith("https://")) {
+                    val normUrl = url.trimEnd('/').lowercase()
+                    if (title.isNotBlank() && url.startsWith("https://") && seenUrls.add(normUrl)) {
                         citations += ResearchCitation(
                             title = title,
                             url = url,
@@ -205,6 +207,18 @@ class ResearchEngine(
                         )
                     }
                 }
+                val verificationObj = json.optJSONObject("verification")
+                val sourceTypes = citations.map { it.sourceType.lowercase() }.distinct()
+                val computedScore = verificationObj?.optInt("confidenceScore", 0)?.takeIf { it > 0 }
+                    ?: if (citations.isEmpty()) 15 else (35 + citations.size.coerceAtMost(4) * 10 + (sourceTypes.size - 1).coerceAtLeast(0) * 15).coerceAtMost(95)
+                val computedLevel = verificationObj?.optString("confidenceLevel")?.takeIf { it.isNotBlank() }
+                    ?: when {
+                        computedScore >= 75 -> "high"
+                        computedScore >= 50 -> "medium"
+                        else -> "low"
+                    }
+                val corroborated = verificationObj?.optBoolean("multiSourceCorroborated")
+                    ?: (sourceTypes.size >= 2 && citations.size >= 2)
                 val report = ResearchReport(
                     id = "res_${UUID.randomUUID().toString().replace("-", "").take(12)}",
                     query = query,
@@ -215,7 +229,10 @@ class ResearchEngine(
                     contradictions = json.optString("contradictions", "").trim(),
                     limitations = json.optString("limitations", "").trim(),
                     recommendations = json.optString("recommendations", "").trim(),
-                    providerLabel = json.optString("provider", "Cloudflare Research Gateway")
+                    providerLabel = json.optString("provider", "Cloudflare Research Gateway"),
+                    confidenceScore = computedScore,
+                    confidenceLevel = computedLevel,
+                    multiSourceCorroborated = corroborated
                 )
                 Result.success(report)
             }
